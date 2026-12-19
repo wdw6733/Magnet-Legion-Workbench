@@ -1,0 +1,40 @@
+# 依赖与构建产物
+node_modules/
+dist/
+target/
+*.apk
+*.aab
+*.exe
+*.msi
+*.dmg
+
+# 本地数据与密钥（绝不入库）
+data/
+secrets/
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# 前端 / 客户端工具链
+.vite/
+coverage/
+clients/pc/src-tauri/gen/
+clients/android/android/app/build/
+clients/android/android/build/
+clients/android/android/.gradle/
+clients/android/android/local.properties
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

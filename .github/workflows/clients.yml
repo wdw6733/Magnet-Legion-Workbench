@@ -1,0 +1,112 @@
+name: 客户端出包（PC / 安卓）
+
+# 手动触发或打 v* tag 时出包，产物上传为 artifact 下载。
+# 这是独立 workflow，失败不会影响主 CI（ci.yml）与镜像构建（docker.yml）。
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  pc-windows:
+    name: PC 端 Tauri（Windows）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/pc/src-tauri
+
+      - name: 构建前端（web/dist，Tauri 打包时引用）
+        shell: bash
+        working-directory: web
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: 安装 PC 壳依赖
+        shell: bash
+        working-directory: clients/pc
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: 生成 Tauri 图标（.ico 等）
+        shell: bash
+        working-directory: clients/pc
+        run: npm run icon || npx --yes @tauri-apps/cli icon src-tauri/icons/icon.png
+
+      - name: Tauri 构建 Windows 安装包
+        shell: bash
+        working-directory: clients/pc
+        run: npm run tauri -- build || npx --yes @tauri-apps/cli build
+
+      - name: 上传安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: legion-pc-windows
+          path: |
+            clients/pc/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+  android:
+    name: 安卓端 Capacitor（debug APK）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 安装 JDK 21（Capacitor 7 要求）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # ubuntu-latest 已预装 Android SDK（ANDROID_HOME 已设），不再用 setup-android
+      # （其默认装已下线的 tools 包会失败）
+
+      - name: 构建前端（web/dist，Capacitor 同步时引用）
+        working-directory: web
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: 安装安卓壳依赖并同步前端
+        working-directory: clients/android
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          if [ ! -d android ]; then npx cap add android; fi
+          npx cap sync android
+          # 允许局域网 http 后端（cleartext）
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q usesCleartextTraffic "$MANIFEST"; then
+            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          fi
+
+      - name: Gradle 构建 debug APK
+        working-directory: clients/android/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: legion-android-debug-apk
+          path: clients/android/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

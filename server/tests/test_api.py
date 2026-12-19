@@ -1,0 +1,173 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+
+
+@pytest.fixture()
+def client(tmp_path):
+    with TestClient(create_app(str(tmp_path))) as c:
+        yield c
+
+
+@pytest.fixture()
+def auth(client):
+    assert client.get("/api/auth/status").json() == {"setup_done": False}
+    assert client.post("/api/auth/setup", json={"password": "leader-pass"}).status_code == 200
+    token = client.post("/api/auth/login", json={"password": "leader-pass"}).json()["token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def channel_id(client, auth, name):
+    for ch in client.get("/api/channels", headers=auth).json():
+        if ch["name"] == name:
+            return ch["id"]
+    raise AssertionError(name)
+
+
+def agent_by_name(client, auth, name):
+    for a in client.get("/api/agents", headers=auth).json():
+        if a["name"] == name:
+            return a
+    raise AssertionError(name)
+
+
+def test_auth_flow(client, auth):
+    assert client.get("/api/auth/status").json() == {"setup_done": True}
+    assert client.post("/api/auth/setup", json={"password": "again-pass"}).status_code == 409
+    assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+    assert client.get("/api/channels").status_code == 401
+    assert client.get("/api/health").json()["ok"] is True
+
+
+def test_seed_channels_and_agents(client, auth):
+    channels = client.get("/api/channels", headers=auth).json()
+    assert [c["name"] for c in channels] == [
+        "总指挥", "视频创作", "软件开发", "自媒体", "社区运营", "电商运营", "服务器运维"]
+    assert channels[1]["default_tags"] == ["video"]
+
+    agents = client.get("/api/agents", headers=auth).json()
+    names = {a["name"] for a in agents}
+    # 默认只有通用示例模板，不预置任何个人账号/服务
+    assert names == {"API智能体示例", "中转站工人示例", "PC桥账号示例",
+                     "Webhook服务示例", "Mock示例智能体"}
+    mock = agent_by_name(client, auth, "Mock示例智能体")
+    assert mock["enabled"] is True
+    assert all(a["enabled"] is False for a in agents if a["name"] != "Mock示例智能体")
+    # config_public 不回显密钥值
+    magpie = agent_by_name(client, auth, "API智能体示例")
+    r = client.patch(f"/api/agents/{magpie['id']}", headers=auth,
+                     json={"config": {"api_key": "should-not-leak", "secret_ref": "API_GATEWAY_KEY"}})
+    assert "should-not-leak" not in r.text
+    assert r.json()["config_public"]["secret_ref"] == "API_GATEWAY_KEY"
+
+
+def test_mock_auto_claim_to_review_and_accept(client, auth):
+    cid = channel_id(client, auth, "视频创作")
+    r = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "做一条山海经短视频脚本", "body": "梼杌主题",
+        "assign_mode": "auto"})
+    assert r.status_code == 200
+    task = r.json()
+    assert task["agent_name"] == "Mock示例智能体"
+    # BackgroundTasks 在 TestClient 中同步跑完 mock（延时 1s）
+    detail = client.get(f"/api/tasks/{task['id']}", headers=auth).json()
+    assert detail["status"] == "review"
+    assert "Mock" in detail["result"]
+    feed = client.get(f"/api/channels/{cid}/feed", headers=auth).json()
+    kinds = [i["kind"] for i in feed]
+    assert "task" in kinds and "message" in kinds
+    assert any("接单" in i.get("body", "") for i in feed if i["kind"] == "message")
+    r = client.post(f"/api/tasks/{task['id']}/review", headers=auth,
+                    json={"action": "accept", "opinion": "不错"})
+    assert r.json()["status"] == "done"
+    stats = client.get("/api/stats", headers=auth).json()
+    assert stats["today_done"] == 1
+
+
+def test_mention_assign_and_agent_callback(client, auth):
+    # 新建一个 webhook 智能体（禁用 -> mention 挂起排队，但已指派，可回调）
+    r = client.post("/api/agents", headers=auth, json={
+        "name": "测试服务", "adapter": "webhook_service", "role": "测试",
+        "tags": ["ops"], "enabled": False, "config": {"webhook_url": "", "secret_ref": ""}})
+    agent = r.json()
+    token = client.post(f"/api/agents/{agent['id']}/token", headers=auth).json()["token"]
+    cid = channel_id(client, auth, "服务器运维")
+    task = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "检查容器健康", "body": "看一眼",
+        "assign_mode": "mention", "agent_id": agent["id"]}).json()
+    assert task["agent_id"] == agent["id"]
+    assert task["status"] == "queued"  # 未启用挂起
+
+    hdr = {"X-Agent-Token": token}
+    assert client.post(f"/api/agent/tasks/{task['id']}/heartbeat",
+                       json={"stage": "started"}, headers=hdr).status_code == 200
+    assert client.post(f"/api/agent/tasks/{task['id']}/progress",
+                       json={"stage": "checking", "log": "容器 healthy"}, headers=hdr).status_code == 200
+    r = client.post(f"/api/agent/tasks/{task['id']}/complete", headers=hdr, json={
+        "result": "全部 healthy", "artifact_urls": ["http://example.local/report"]})
+    assert r.json()["status"] == "review"
+    detail = client.get(f"/api/tasks/{task['id']}", headers=auth).json()
+    assert detail["result"] == "全部 healthy"
+    assert detail["artifacts"][0]["url"] == "http://example.local/report"
+    # 错误 token 被拒
+    assert client.post(f"/api/agent/tasks/{task['id']}/heartbeat", json={},
+                       headers={"X-Agent-Token": "bad"}).status_code == 401
+
+
+def test_approval_flow(client, auth):
+    cid = channel_id(client, auth, "自媒体")
+    task = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "发布公众号文章", "body": "正文已备好",
+        "assign_mode": "auto"}).json()
+    assert task["status"] == "pending_approval"
+    assert task["needs_approval"] is True
+    r = client.post(f"/api/tasks/{task['id']}/approve", headers=auth, json={"opinion": "可以发"})
+    assert r.json()["agent_name"] == "Mock示例智能体"
+    assert client.get(f"/api/tasks/{task['id']}", headers=auth).json()["status"] == "review"
+
+    task2 = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "付款买素材", "body": "x", "assign_mode": "auto"}).json()
+    assert task2["status"] == "pending_approval"
+    r = client.post(f"/api/tasks/{task2['id']}/reject", headers=auth, json={"opinion": "先不买"})
+    assert r.json()["status"] == "cancelled"
+
+
+def test_reroute_to_another_agent(client, auth):
+    other = client.post("/api/agents", headers=auth, json={
+        "name": "Mock二号", "adapter": "mock", "role": "联调", "tags": ["dev"],
+        "enabled": True, "config": {}}).json()
+    cid = channel_id(client, auth, "软件开发")
+    task = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "修一个 bug", "body": "空指针", "assign_mode": "auto"}).json()
+    first_agent = task["agent_id"]
+    r = client.post(f"/api/tasks/{task['id']}/reroute", headers=auth,
+                    json={"agent_id": other["id"]})
+    assert r.json()["agent_id"] == other["id"]
+    assert r.json()["agent_id"] != first_agent or first_agent == other["id"]
+    assert client.get(f"/api/tasks/{task['id']}", headers=auth).json()["status"] == "review"
+
+
+def test_broadcast_creates_children(client, auth):
+    cid = channel_id(client, auth, "总指挥")
+    task = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "各出一版方案", "body": "比一比",
+        "assign_mode": "broadcast"}).json()
+    children = [t for t in client.get("/api/tasks", headers=auth).json()
+                if t["parent_id"] == task["id"]]
+    assert len(children) >= 1
+    assert all(c["status"] == "review" for c in children)
+
+
+def test_message_and_no_eligible_queued(client, auth):
+    cid = channel_id(client, auth, "总指挥")
+    msg = client.post(f"/api/channels/{cid}/messages", headers=auth,
+                      json={"body": "开工"}).json()
+    assert msg["author_type"] == "leader"
+    # 无人具备的标签 -> queued + system 说明
+    task = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "量子计算任务", "body": "x",
+        "tags": ["quantum"], "assign_mode": "auto"}).json()
+    assert task["status"] == "queued"
+    feed = client.get(f"/api/channels/{cid}/feed", headers=auth).json()
+    assert any("暂无合格成员" in i.get("body", "") for i in feed if i["kind"] == "message")

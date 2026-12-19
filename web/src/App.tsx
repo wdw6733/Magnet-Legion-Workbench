@@ -1,0 +1,595 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  api, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
+  ApiError, type Agent, type Channel, type FeedItem, type Stats, type Task,
+} from './api';
+import { AgentManager, Avatar, Modal, TaskCard, fmtTime, healthDot } from './components';
+
+type AuthState = 'checking' | 'setup' | 'login' | 'ready' | 'unreachable';
+
+const ACTIVE_STATUSES = ['pending_approval', 'queued', 'claimed', 'running', 'review', 'blocked'];
+
+export default function App() {
+  const [auth, setAuth] = useState<AuthState>('checking');
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [feed, setFeed] = useState<FeedItem[]>([]);
+  const [allTasks, setAllTasks] = useState<Task[]>([]);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [channelId, setChannelId] = useState<number | null>(null);
+  const [sseOn, setSseOn] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [agentMgrOpen, setAgentMgrOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
+  const feedRef = useRef<HTMLDivElement>(null);
+  const channelIdRef = useRef<number | null>(null);
+  channelIdRef.current = channelId;
+
+  const notify = useCallback((msg: string, err?: boolean) => {
+    setToast({ msg, err });
+    window.setTimeout(() => setToast(null), 3600);
+  }, []);
+
+  /* ---------- 数据加载 ---------- */
+  const loadFeed = useCallback(async (cid: number) => {
+    try {
+      setFeed(await api.feed(cid));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setAuth('login');
+    }
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    const [chs, ags, st, tasks] = await Promise.all([
+      api.channels(), api.agents(), api.stats().catch(() => null), api.tasks().catch(() => [] as Task[]),
+    ]);
+    chs.sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id - b.id);
+    setChannels(chs);
+    setAgents(ags);
+    if (st) setStats(st);
+    setAllTasks(tasks);
+    const cur = channelIdRef.current;
+    const next = cur != null && chs.some((c) => c.id === cur) ? cur : chs[0]?.id ?? null;
+    setChannelId(next);
+    if (next != null) await loadFeed(next);
+  }, [loadFeed]);
+
+  /* ---------- 鉴权启动 ---------- */
+  useEffect(() => {
+    (async () => {
+      try {
+        const { setup_done } = await api.authStatus();
+        if (!setup_done) return setAuth('setup');
+        if (!getToken()) return setAuth('login');
+        await loadAll();
+        setAuth('ready');
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) setAuth('login');
+        else setAuth('unreachable');
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /* ---------- SSE 实时 + 轮询兜底 ---------- */
+  useEffect(() => {
+    if (auth !== 'ready') return;
+    const refresh = () => { void loadAll(); };
+    const stop = subscribeEvents({
+      onState: setSseOn,
+      onEvent: () => refresh(),
+    });
+    // SSE 断开时轮询兜底；连通时低频校准一次，防漏事件。
+    const timer = window.setInterval(() => {
+      refresh();
+    }, 15000);
+    const fastPoll = window.setInterval(() => {
+      if (!sseOnRef.current) refresh();
+    }, 6000);
+    return () => {
+      stop();
+      window.clearInterval(timer);
+      window.clearInterval(fastPoll);
+    };
+  }, [auth, loadAll]);
+
+  const sseOnRef = useRef(false);
+  sseOnRef.current = sseOn;
+
+  /* ---------- 切频道 ---------- */
+  useEffect(() => {
+    if (auth === 'ready' && channelId != null) void loadFeed(channelId);
+  }, [channelId, auth, loadFeed]);
+
+  /* ---------- 群聊自动滚到底 ---------- */
+  const feedLen = feed.length;
+  const lastFeedKey = feedLen ? `${feed[feedLen - 1].kind}-${feed[feedLen - 1].id}-${(feed[feedLen - 1] as Task).status || ''}` : '';
+  useEffect(() => {
+    const el = feedRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [lastFeedKey, channelId]);
+
+  const channel = channels.find((c) => c.id === channelId) || null;
+  const pendingByChannel = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const t of allTasks) {
+      if (ACTIVE_STATUSES.includes(t.status)) m.set(t.channel_id, (m.get(t.channel_id) || 0) + 1);
+    }
+    return m;
+  }, [allTasks]);
+
+  if (auth !== 'ready') {
+    return (
+      <AuthScreen
+        state={auth}
+        notify={notify}
+        toast={toast}
+        onDone={async () => {
+          await loadAll();
+          setAuth('ready');
+        }}
+        onRetry={() => window.location.reload()}
+      />
+    );
+  }
+
+  const onlineCount = agents.filter((a) => a.enabled && healthDot(a).cls === 'dot-on').length;
+
+  return (
+    <div className="layout">
+      {/* ---------- 顶栏 ---------- */}
+      <header className="topbar">
+        <button className="icon-btn only-mobile" onClick={() => setSidebarOpen(true)} aria-label="打开频道与成员">☰</button>
+        <div className="brand">
+          <span className="brand-mark">⚔</span>
+          <span className="brand-name">Agent军团工作台</span>
+          <span className={`conn-dot ${sseOn ? 'conn-on' : 'conn-off'}`} title={sseOn ? '实时连接正常' : '实时连接断开，轮询兜底中'} />
+        </div>
+        <div className="stats-bar">
+          <Stat label="今日完成" value={stats?.today_done ?? 0} cls="stat-done" />
+          <Stat label="运行中" value={stats?.running ?? 0} cls="stat-running" />
+          <Stat label="排队" value={stats?.queued ?? 0} cls="stat-queued" />
+          <Stat label="待审批" value={stats?.pending_approval ?? 0} cls="stat-approval" highlight={(stats?.pending_approval ?? 0) > 0} />
+          <Stat label="成员在线" value={`${onlineCount}/${agents.length}`} cls="stat-agents" />
+        </div>
+        <div className="top-actions">
+          <button className="btn btn-sm" onClick={() => setAgentMgrOpen(true)}>🤖 智能体管理</button>
+          <button className="icon-btn" title="后端地址与账号设置" onClick={() => setSettingsOpen(true)}>⚙</button>
+        </div>
+      </header>
+
+      <div className="main">
+        {/* ---------- 左侧：频道 + 成员 ---------- */}
+        <aside className={`sidebar ${sidebarOpen ? 'sidebar-open' : ''}`}>
+          <div className="sidebar-head only-mobile">
+            <span>频道与成员</span>
+            <button className="icon-btn" onClick={() => setSidebarOpen(false)}>✕</button>
+          </div>
+          <div className="side-section-title">频道</div>
+          <nav className="channel-list">
+            {channels.map((c) => (
+              <button
+                key={c.id}
+                className={`channel-item ${c.id === channelId ? 'channel-active' : ''}`}
+                onClick={() => {
+                  setChannelId(c.id);
+                  setSidebarOpen(false);
+                }}
+              >
+                <span className="channel-icon">{c.icon || '💬'}</span>
+                <span className="channel-name">{c.name}</span>
+                {(pendingByChannel.get(c.id) || 0) > 0 && (
+                  <span className="channel-badge">{pendingByChannel.get(c.id)}</span>
+                )}
+              </button>
+            ))}
+            {channels.length === 0 && <div className="empty-hint">暂无频道</div>}
+          </nav>
+
+          <div className="side-section-title">
+            军团成员（{agents.length}）
+            <button className="link-btn" onClick={() => setAgentMgrOpen(true)}>管理</button>
+          </div>
+          <div className="member-list">
+            {agents.map((a) => {
+              const dot = healthDot(a);
+              return (
+                <div key={a.id} className={`member-item ${a.enabled ? '' : 'member-disabled'}`} title={a.role || ''}>
+                  <div className="member-avatar-wrap">
+                    <Avatar name={a.name} size={32} />
+                    <span className={`dot dot-abs ${dot.cls}`} title={dot.label} />
+                  </div>
+                  <div className="member-info">
+                    <div className="member-name">
+                      {a.name}
+                      {(a.running ?? 0) > 0 && <span className="running-chip">▶ {a.running}</span>}
+                    </div>
+                    <div className="member-role">{a.role || dot.label}</div>
+                    <div className="tag-row">
+                      {(a.tags || []).slice(0, 4).map((t) => <span key={t} className="tag-chip">{t}</span>)}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            {agents.length === 0 && <div className="empty-hint">还没有成员，点「智能体管理」接入。</div>}
+          </div>
+        </aside>
+        {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
+
+        {/* ---------- 中间：群聊流 ---------- */}
+        <section className="chat">
+          <div className="chat-head">
+            <span className="chat-title">{channel ? `${channel.icon || '💬'} ${channel.name}` : '选择频道'}</span>
+            {channel?.default_tags && channel.default_tags.length > 0 && (
+              <span className="chat-tags">
+                默认能力：{channel.default_tags.map((t) => <span key={t} className="tag-chip">{t}</span>)}
+              </span>
+            )}
+            <span className="chat-conn">{sseOn ? '● 实时' : '○ 轮询兜底'}</span>
+          </div>
+
+          <div className="feed" ref={feedRef}>
+            {feed.map((item) =>
+              item.kind === 'message' ? (
+                <MessageRow key={`m-${item.id}`} item={item} />
+              ) : (
+                <div key={`t-${item.id}`} className="feed-task">
+                  <TaskCard task={item} agents={agents} onChanged={() => void loadAll()} notify={notify} />
+                </div>
+              ),
+            )}
+            {feed.length === 0 && (
+              <div className="empty-feed">
+                <div className="empty-feed-icon">⚔</div>
+                <p>军团待命。总领导，在下方下发第一个任务——</p>
+                <p className="empty-feed-sub">切到「发任务」，智能体会按角色与能力自动认领；也可以 @ 指定某位成员。</p>
+              </div>
+            )}
+          </div>
+
+          {channel && (
+            <Composer
+              channel={channel}
+              agents={agents}
+              notify={notify}
+              onSent={() => void loadAll()}
+            />
+          )}
+        </section>
+      </div>
+
+      {agentMgrOpen && (
+        <AgentManager agents={agents} onClose={() => setAgentMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
+      )}
+      {settingsOpen && (
+        <SettingsModal
+          onClose={() => setSettingsOpen(false)}
+          notify={notify}
+          onLogout={() => {
+            setToken('');
+            setSettingsOpen(false);
+            setAuth('login');
+          }}
+        />
+      )}
+      {toast && <div className={`toast ${toast.err ? 'toast-err' : ''}`}>{toast.msg}</div>}
+    </div>
+  );
+}
+
+function Stat({ label, value, cls, highlight }: { label: string; value: number | string; cls: string; highlight?: boolean }) {
+  return (
+    <div className={`stat ${cls} ${highlight ? 'stat-highlight' : ''}`}>
+      <span className="stat-value">{value}</span>
+      <span className="stat-label">{label}</span>
+    </div>
+  );
+}
+
+function MessageRow({ item }: { item: Extract<FeedItem, { kind: 'message' }> }) {
+  if (item.author_type === 'system') {
+    return (
+      <div className="msg-system">
+        <span>{item.body}</span>
+        <span className="msg-time">{fmtTime(item.created_at)}</span>
+      </div>
+    );
+  }
+  const isLeader = item.author_type === 'leader';
+  const name = item.author_name || (isLeader ? '总领导' : '智能体');
+  return (
+    <div className={`msg-row ${isLeader ? 'msg-leader' : ''}`}>
+      <Avatar name={isLeader ? '总' : name} />
+      <div className="msg-main">
+        <div className="msg-head">
+          <span className="msg-name">{isLeader ? '👑 总领导' : name}</span>
+          <span className="msg-time">{fmtTime(item.created_at)}</span>
+        </div>
+        <div className="msg-bubble">{item.body}</div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- 输入区 ---------------- */
+
+function Composer({ channel, agents, notify, onSent }: {
+  channel: Channel;
+  agents: Agent[];
+  notify: (m: string, e?: boolean) => void;
+  onSent: () => void;
+}) {
+  const [mode, setMode] = useState<'message' | 'task'>('task');
+  const [text, setText] = useState('');
+  const [mention, setMention] = useState<Agent | null>(null);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [assignMode, setAssignMode] = useState<'auto' | 'mention' | 'broadcast'>('auto');
+  const [priority, setPriority] = useState('normal');
+  const [needsApproval, setNeedsApproval] = useState(false);
+  const [selectedTags, setSelectedTags] = useState<string[]>(channel.default_tags || []);
+  const [sending, setSending] = useState(false);
+  const taRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    setSelectedTags(channel.default_tags || []);
+  }, [channel.id, channel.default_tags]);
+
+  const tagPool = useMemo(() => {
+    const s = new Set<string>(channel.default_tags || []);
+    agents.forEach((a) => (a.tags || []).forEach((t) => s.add(t)));
+    return [...s];
+  }, [channel.default_tags, agents]);
+
+  const mentionCandidates = useMemo(() => {
+    if (mentionQuery == null) return [];
+    const q = mentionQuery.toLowerCase();
+    return agents.filter((a) => a.enabled && a.name.toLowerCase().includes(q)).slice(0, 8);
+  }, [mentionQuery, agents]);
+
+  function onTextChange(v: string) {
+    setText(v);
+    const m = v.match(/@([^\s@]*)$/);
+    setMentionQuery(m ? m[1] : null);
+  }
+
+  function pickMention(a: Agent) {
+    setText((v) => v.replace(/@[^\s@]*$/, `@${a.name} `));
+    setMention(a);
+    setAssignMode('mention');
+    if (mode === 'message') setMode('task');
+    setMentionQuery(null);
+    taRef.current?.focus();
+  }
+
+  async function send() {
+    const body = text.trim();
+    if (!body || sending) return;
+    setSending(true);
+    try {
+      if (mode === 'message') {
+        await api.sendMessage(channel.id, body);
+      } else {
+        const title = body.split('\n')[0].slice(0, 80);
+        await api.createTask({
+          channel_id: channel.id,
+          title,
+          body,
+          tags: selectedTags,
+          priority,
+          assign_mode: assignMode,
+          agent_id: assignMode === 'mention' ? mention?.id : undefined,
+          needs_approval: needsApproval,
+        });
+        if (assignMode === 'mention' && !mention) {
+          notify('已发任务，但未选 @ 成员，后端可能按自动认领处理', true);
+        } else {
+          notify(needsApproval ? '任务已提交，等待审批后派发' : '任务已下发，等待认领');
+        }
+      }
+      setText('');
+      setMention(null);
+      setAssignMode('auto');
+      setNeedsApproval(false);
+      onSent();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '发送失败', true);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <div className="composer">
+      {mentionQuery != null && mentionCandidates.length > 0 && (
+        <div className="mention-popup">
+          <div className="mention-title">@ 指定成员执行</div>
+          {mentionCandidates.map((a) => (
+            <button key={a.id} className="mention-item" onMouseDown={(e) => { e.preventDefault(); pickMention(a); }}>
+              <Avatar name={a.name} size={26} />
+              <span className={`dot ${healthDot(a).cls}`} />
+              <span className="mention-name">{a.name}</span>
+              <span className="mention-role">{a.role || ''}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="composer-bar">
+        <div className="mode-switch">
+          <button className={mode === 'message' ? 'mode-on' : ''} onClick={() => setMode('message')}>💬 发言</button>
+          <button className={mode === 'task' ? 'mode-on' : ''} onClick={() => setMode('task')}>📋 发任务</button>
+        </div>
+        {mode === 'task' && (
+          <>
+            <select value={assignMode} onChange={(e) => setAssignMode(e.target.value as typeof assignMode)} title="派发方式">
+              <option value="auto">自动认领</option>
+              <option value="mention">@ 指定{mention ? `：${mention.name}` : ''}</option>
+              <option value="broadcast">广播赛马</option>
+            </select>
+            <select value={priority} onChange={(e) => setPriority(e.target.value)} title="优先级">
+              <option value="low">低优先级</option>
+              <option value="normal">普通</option>
+              <option value="high">高优先级</option>
+              <option value="urgent">紧急</option>
+            </select>
+            <label className="approval-check" title="对外发布/付款/删数据等红线动作，批准后才派发">
+              <input type="checkbox" checked={needsApproval} onChange={(e) => setNeedsApproval(e.target.checked)} />
+              需审批
+            </label>
+          </>
+        )}
+      </div>
+
+      {mode === 'task' && tagPool.length > 0 && (
+        <div className="composer-tags">
+          <span className="composer-tags-label">能力要求：</span>
+          {tagPool.map((t) => (
+            <button
+              key={t}
+              className={`tag-toggle ${selectedTags.includes(t) ? 'tag-on' : ''}`}
+              onClick={() => setSelectedTags((s) => (s.includes(t) ? s.filter((x) => x !== t) : [...s, t]))}
+            >
+              {t}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="composer-input-row">
+        <textarea
+          ref={taRef}
+          value={text}
+          rows={2}
+          placeholder={
+            mode === 'task'
+              ? `在「${channel.name}」下发任务… 输入 @ 可指定成员，回车发送，Shift+回车换行`
+              : `在「${channel.name}」发言… 回车发送`
+          }
+          onChange={(e) => onTextChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && mentionQuery == null) {
+              e.preventDefault();
+              void send();
+            }
+            if (e.key === 'Escape') setMentionQuery(null);
+          }}
+        />
+        <button className="btn btn-primary btn-send" disabled={sending || !text.trim()} onClick={() => void send()}>
+          {sending ? '发送中…' : mode === 'task' ? '下发任务' : '发送'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- 登录 / 首次设置 / 设置 ---------------- */
+
+function AuthScreen({ state, onDone, onRetry, notify, toast }: {
+  state: AuthState;
+  onDone: () => Promise<void>;
+  onRetry: () => void;
+  notify: (m: string, e?: boolean) => void;
+  toast: { msg: string; err?: boolean } | null;
+}) {
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [serverUrl, setServerUrlState] = useState(getServerUrl());
+  const [busy, setBusy] = useState(false);
+
+  async function submit() {
+    if (!password) return notify('请输入密码', true);
+    setServerUrl(serverUrl);
+    setBusy(true);
+    try {
+      if (state === 'setup') {
+        if (password.length < 6) return notify('密码至少 6 位', true);
+        if (password !== confirm) return notify('两次密码不一致', true);
+        const r = await api.setup(password);
+        if (r.token) setToken(r.token);
+        else {
+          const login = await api.login(password);
+          setToken(login.token);
+        }
+        notify('总领导密码已设置，欢迎入驻指挥台');
+      } else {
+        const { token } = await api.login(password);
+        setToken(token);
+      }
+      await onDone();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '失败，请重试', true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="auth-page">
+      <div className="auth-card">
+        <div className="auth-brand">⚔</div>
+        <h1>Agent军团工作台</h1>
+        <p className="auth-sub">Magnet Legion Workbench · 总指挥入口</p>
+        {state === 'checking' && <p className="auth-note">正在连接后端…</p>}
+        {state === 'unreachable' && (
+          <>
+            <p className="auth-note auth-err">连不上后端。PC/安卓壳请填后端地址（局域网 / Tailscale / NetBird）；容器 Web 版留空走同源。</p>
+            <label className="auth-field">后端地址
+              <input value={serverUrl} onChange={(e) => setServerUrlState(e.target.value)} placeholder="如 http://<服务器地址>:39291" />
+            </label>
+            <button className="btn btn-primary btn-block" onClick={() => { setServerUrl(serverUrl); onRetry(); }}>保存并重试</button>
+          </>
+        )}
+        {(state === 'setup' || state === 'login') && (
+          <>
+            <p className="auth-note">{state === 'setup' ? '首次使用：设置总领导登录密码。' : '总领导，请登录。'}</p>
+            <label className="auth-field">后端地址（容器 Web 版留空）
+              <input value={serverUrl} onChange={(e) => setServerUrlState(e.target.value)} placeholder="留空 = 同源 /api" />
+            </label>
+            <label className="auth-field">密码
+              <input type="password" value={password} autoFocus
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && state === 'login' && void submit()} />
+            </label>
+            {state === 'setup' && (
+              <label className="auth-field">确认密码
+                <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && void submit()} />
+              </label>
+            )}
+            <button className="btn btn-primary btn-block" disabled={busy} onClick={() => void submit()}>
+              {busy ? '处理中…' : state === 'setup' ? '设置并进入指挥台' : '登录'}
+            </button>
+          </>
+        )}
+      </div>
+      {toast && <div className={`toast ${toast.err ? 'toast-err' : ''}`}>{toast.msg}</div>}
+    </div>
+  );
+}
+
+function SettingsModal({ onClose, onLogout, notify }: {
+  onClose: () => void;
+  onLogout: () => void;
+  notify: (m: string, e?: boolean) => void;
+}) {
+  const [serverUrl, setServerUrlState] = useState(getServerUrl());
+  return (
+    <Modal title="⚙ 设置" onClose={onClose}>
+      <label className="auth-field">后端地址（PC/安卓壳填写；容器 Web 版留空走同源 /api）
+        <input value={serverUrl} onChange={(e) => setServerUrlState(e.target.value)} placeholder="如 http://<服务器地址>:39291" />
+      </label>
+      <p className="modal-note">保存后刷新页面生效。地址存本机 localStorage，不上传。</p>
+      <div className="form-actions">
+        <button className="btn btn-ghost-danger" onClick={onLogout}>退出登录</button>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" onClick={() => {
+          setServerUrl(serverUrl);
+          notify('已保存，正在刷新…');
+          window.setTimeout(() => window.location.reload(), 500);
+        }}>保存并刷新</button>
+      </div>
+    </Modal>
+  );
+}

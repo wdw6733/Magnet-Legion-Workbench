@@ -1,0 +1,64 @@
+# API 契约 v0.1（前后端/客户端共同遵守）
+
+Base: `/api`，JSON。登录后用 `Authorization: Bearer <session_token>`。
+智能体回调用 `X-Agent-Token: <token>`。实时事件 `GET /api/events`（SSE）。
+
+## Auth
+- `POST /api/auth/setup` {password} 首次设置总领导密码（已设置则 409）
+- `POST /api/auth/login` {password} → {token}
+- `GET /api/auth/status` → {setup_done: bool}
+
+## Channels
+- `GET /api/channels` → [{id,name,icon,default_tags,sort}]
+- `POST /api/channels` {name,icon?,default_tags?}
+- `PATCH /api/channels/{id}` / `DELETE /api/channels/{id}`
+
+## Agents
+- `GET /api/agents` → [{id,name,adapter,role,tags,enabled,health,concurrency,
+  running,weight,last_heartbeat,config_public}]（config_public 不含密钥值）
+- `POST /api/agents` {name,adapter,role,tags,concurrency,weight,config}
+- `PATCH /api/agents/{id}` / `DELETE /api/agents/{id}`
+- `POST /api/agents/{id}/token` → {token}（只显示一次，存哈希）
+- `POST /api/agents/{id}/ping` 适配器健康检查 → {ok,detail}
+
+adapter 取值：`openai_compatible | muse_relay | launcher_bridge | webhook_service | mock`
+config 示例：
+- openai_compatible: {base_url, model, secret_ref}
+- muse_relay: {relay_url, worker, scope, secret_ref}
+- launcher_bridge: {bridge_url, account, secret_ref}
+- webhook_service: {webhook_url, secret_ref}
+
+## Tasks / Messages（群聊流）
+- `GET /api/channels/{id}/feed?limit=100` → [{kind:"message"|"task", ...}]
+  message: {id,channel_id,author_type:"leader"|"agent"|"system",author_id,
+            author_name,body,created_at}
+  task: 见下，含 events 摘要与 artifacts
+- `POST /api/channels/{id}/messages` {body} 总领导发言
+- `POST /api/tasks` {channel_id,title,body,tags?,priority?,
+  assign_mode:"auto"|"mention"|"broadcast", agent_id?（mention 必填）,
+  needs_approval?} → task（后端立即尝试认领/派发或进待审批）
+- `GET /api/tasks?status=&channel_id=` / `GET /api/tasks/{id}`（含 events/artifacts）
+- `POST /api/tasks/{id}/approve` {opinion?} / `POST /api/tasks/{id}/reject` {opinion}
+- `POST /api/tasks/{id}/reroute` {agent_id?} 换人重派
+- `POST /api/tasks/{id}/cancel`
+- `POST /api/tasks/{id}/review` {action:"accept"|"return", opinion?}
+
+task 字段：{id,channel_id,title,body,tags,priority,assign_mode,status,
+agent_id,agent_name,result,error,created_at,updated_at,claimed_at,finished_at,
+attempts,needs_approval}
+status：pending_approval|queued|claimed|running|review|done|blocked|failed|cancelled
+
+## 智能体回调（X-Agent-Token）
+- `POST /api/agent/tasks/{id}/heartbeat` {stage?}
+- `POST /api/agent/tasks/{id}/progress` {stage,log}
+- `POST /api/agent/tasks/{id}/complete` {result,artifact_urls?}
+- `POST /api/agent/tasks/{id}/fail` {reason}
+- `POST /api/agent/tasks/{id}/blocked` {reason}
+
+## SSE 事件
+`GET /api/events` 事件类型：message.created、task.created、task.updated、
+agent.updated、approval.requested。data 为对应对象 JSON。
+
+## 系统
+- `GET /api/health` → {ok,version,agents_online,tasks_running}
+- `GET /api/stats` → {today_done,running,queued,pending_approval,agents:[...]}

@@ -1,0 +1,18 @@
+# 根 Dockerfile 构建上下文瘦身（同时避免把密钥/数据打进镜像）
+.git
+.github
+data
+secrets
+.env
+.env.*
+node_modules
+web/node_modules
+web/dist
+clients
+docs
+deploy
+__pycache__
+**/__pycache__
+.pytest_cache
+*.md
+!README.md

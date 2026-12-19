@@ -1,0 +1,301 @@
+// API 客户端：严格按 docs/api-contract.md。
+// 后端地址：localStorage.server_url（PC/安卓壳首次填写）；为空时同源 /api（容器直出 Web）。
+// 登录 token：localStorage.mlw_token。
+
+export type Adapter =
+  | 'openai_compatible'
+  | 'muse_relay'
+  | 'launcher_bridge'
+  | 'webhook_service'
+  | 'mock';
+
+export interface Channel {
+  id: number;
+  name: string;
+  icon?: string;
+  default_tags?: string[];
+  sort?: number;
+}
+
+export interface Agent {
+  id: number;
+  name: string;
+  adapter: Adapter;
+  role?: string;
+  tags?: string[];
+  enabled: boolean;
+  health?: string; // online | offline | unknown ...
+  concurrency?: number;
+  running?: number;
+  weight?: number;
+  last_heartbeat?: string | null;
+  config_public?: Record<string, unknown>;
+}
+
+export type TaskStatus =
+  | 'pending_approval'
+  | 'queued'
+  | 'claimed'
+  | 'running'
+  | 'review'
+  | 'done'
+  | 'blocked'
+  | 'failed'
+  | 'cancelled';
+
+export interface TaskEvent {
+  id?: number;
+  kind?: string;
+  stage?: string;
+  log?: string;
+  detail?: string;
+  created_at?: string;
+}
+
+export interface Artifact {
+  id?: number;
+  kind?: string;
+  name?: string;
+  url?: string;
+  path?: string;
+}
+
+export interface Task {
+  id: number;
+  channel_id: number;
+  title: string;
+  body?: string;
+  tags?: string[];
+  priority?: string | number;
+  assign_mode?: 'auto' | 'mention' | 'broadcast';
+  status: TaskStatus;
+  agent_id?: number | null;
+  agent_name?: string | null;
+  result?: string | null;
+  error?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  claimed_at?: string | null;
+  finished_at?: string | null;
+  attempts?: number;
+  needs_approval?: boolean;
+  events?: TaskEvent[];
+  artifacts?: Artifact[];
+}
+
+export interface Message {
+  id: number;
+  channel_id: number;
+  author_type: 'leader' | 'agent' | 'system';
+  author_id?: number | null;
+  author_name?: string;
+  body: string;
+  created_at?: string;
+}
+
+export type FeedItem =
+  | ({ kind: 'message' } & Message)
+  | ({ kind: 'task' } & Task);
+
+export interface Stats {
+  today_done: number;
+  running: number;
+  queued: number;
+  pending_approval: number;
+  agents?: Agent[];
+}
+
+const TOKEN_KEY = 'mlw_token';
+const SERVER_KEY = 'server_url';
+
+export function getServerUrl(): string {
+  return localStorage.getItem(SERVER_KEY) || '';
+}
+
+export function setServerUrl(url: string) {
+  const v = url.trim().replace(/\/+$/, '');
+  if (v) localStorage.setItem(SERVER_KEY, v);
+  else localStorage.removeItem(SERVER_KEY);
+}
+
+/** API base：server_url 已含 /api 结尾则直接用，否则拼 /api；未设置走同源 /api。 */
+export function apiBase(): string {
+  const s = getServerUrl();
+  if (!s) return '/api';
+  return s.endsWith('/api') ? s : `${s}/api`;
+}
+
+export function getToken(): string {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setToken(t: string) {
+  if (t) localStorage.setItem(TOKEN_KEY, t);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let resp: Response;
+  try {
+    resp = await fetch(`${apiBase()}${path}`, { ...init, headers });
+  } catch {
+    throw new ApiError(0, '连不上后端，请检查后端地址与网络');
+  }
+  if (!resp.ok) {
+    let detail = `请求失败（${resp.status}）`;
+    try {
+      const data = (await resp.json()) as { detail?: unknown; message?: string };
+      if (typeof data.detail === 'string') detail = data.detail;
+      else if (data.message) detail = data.message;
+    } catch {
+      /* 非 JSON 错误体，保留默认文案 */
+    }
+    throw new ApiError(resp.status, detail);
+  }
+  if (resp.status === 204) return undefined as T;
+  return (await resp.json()) as T;
+}
+
+const post = <T>(path: string, body?: unknown) =>
+  request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+const patch = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+const del = <T>(path: string) => request<T>(path, { method: 'DELETE' });
+
+export const api = {
+  authStatus: () => request<{ setup_done: boolean }>('/auth/status'),
+  setup: (password: string) => post<{ token?: string }>('/auth/setup', { password }),
+  login: (password: string) => post<{ token: string }>('/auth/login', { password }),
+  health: () =>
+    request<{ ok: boolean; version?: string; agents_online?: number; tasks_running?: number }>('/health'),
+  stats: () => request<Stats>('/stats'),
+
+  channels: () => request<Channel[]>('/channels'),
+  createChannel: (body: { name: string; icon?: string; default_tags?: string[] }) =>
+    post<Channel>('/channels', body),
+  updateChannel: (id: number, body: Partial<Channel>) => patch<Channel>(`/channels/${id}`, body),
+  deleteChannel: (id: number) => del<void>(`/channels/${id}`),
+
+  agents: () => request<Agent[]>('/agents'),
+  createAgent: (body: Record<string, unknown>) => post<Agent>('/agents', body),
+  updateAgent: (id: number, body: Record<string, unknown>) => patch<Agent>(`/agents/${id}`, body),
+  deleteAgent: (id: number) => del<void>(`/agents/${id}`),
+  agentToken: (id: number) => post<{ token: string }>(`/agents/${id}/token`),
+  agentPing: (id: number) => post<{ ok: boolean; detail?: string }>(`/agents/${id}/ping`),
+
+  feed: (channelId: number, limit = 100) =>
+    request<FeedItem[]>(`/channels/${channelId}/feed?limit=${limit}`),
+  sendMessage: (channelId: number, body: string) =>
+    post<Message>(`/channels/${channelId}/messages`, { body }),
+
+  tasks: (params?: { status?: string; channel_id?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.status) q.set('status', params.status);
+    if (params?.channel_id != null) q.set('channel_id', String(params.channel_id));
+    const s = q.toString();
+    return request<Task[]>(`/tasks${s ? `?${s}` : ''}`);
+  },
+  createTask: (body: {
+    channel_id: number;
+    title: string;
+    body: string;
+    tags?: string[];
+    priority?: string;
+    assign_mode: 'auto' | 'mention' | 'broadcast';
+    agent_id?: number;
+    needs_approval?: boolean;
+  }) => post<Task>('/tasks', body),
+  approve: (id: number, opinion?: string) => post<Task>(`/tasks/${id}/approve`, { opinion }),
+  reject: (id: number, opinion: string) => post<Task>(`/tasks/${id}/reject`, { opinion }),
+  reroute: (id: number, agentId?: number) =>
+    post<Task>(`/tasks/${id}/reroute`, agentId != null ? { agent_id: agentId } : {}),
+  cancel: (id: number) => post<Task>(`/tasks/${id}/cancel`),
+  review: (id: number, action: 'accept' | 'return', opinion?: string) =>
+    post<Task>(`/tasks/${id}/review`, { action, opinion }),
+};
+
+export interface SseHandlers {
+  onEvent: (type: string, data: unknown) => void;
+  onState: (connected: boolean) => void;
+}
+
+/**
+ * SSE 实时事件。用 fetch 流式读取以便带 Authorization 头（EventSource 带不了）。
+ * 断线指数退避重连；返回停止函数。
+ */
+export function subscribeEvents(handlers: SseHandlers): () => void {
+  let stopped = false;
+  let controller: AbortController | null = null;
+  let retryMs = 1000;
+
+  async function loop() {
+    while (!stopped) {
+      try {
+        controller = new AbortController();
+        const token = getToken();
+        const resp = await fetch(`${apiBase()}/events`, {
+          headers: {
+            Accept: 'text/event-stream',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          signal: controller.signal,
+        });
+        if (!resp.ok || !resp.body) throw new Error(`SSE ${resp.status}`);
+        handlers.onState(true);
+        retryMs = 1000;
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buf.indexOf('\n\n')) >= 0) {
+            const raw = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            let type = 'message';
+            const dataLines: string[] = [];
+            for (const line of raw.split('\n')) {
+              if (line.startsWith('event:')) type = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+            }
+            if (dataLines.length) {
+              try {
+                handlers.onEvent(type, JSON.parse(dataLines.join('\n')));
+              } catch {
+                handlers.onEvent(type, dataLines.join('\n'));
+              }
+            }
+          }
+        }
+        throw new Error('SSE closed');
+      } catch {
+        if (stopped) return;
+        handlers.onState(false);
+        await new Promise((r) => setTimeout(r, retryMs));
+        retryMs = Math.min(retryMs * 2, 30000);
+      }
+    }
+  }
+
+  void loop();
+  return () => {
+    stopped = true;
+    controller?.abort();
+  };
+}

@@ -1,0 +1,35 @@
+# Magnet Legion Workbench —— 服务器 部署（GHCR 预构建镜像）
+#
+# 用法：
+#   cp .env.example .env   # 填好各 secret_ref 对应的真实值（只留在本机）
+#   mkdir -p data secrets
+#   docker compose up -d
+#   浏览器打开 http://<服务器地址>:8930 ，首次访问设置总领导密码
+#
+# 离线/不想拉新镜像时：docker compose up -d --pull never
+
+services:
+  legion:
+    image: ghcr.io/wdw6733/magnet-legion-workbench:latest
+    container_name: magnet-legion-workbench
+    pull_policy: always
+    restart: unless-stopped
+    ports:
+      # 默认只建议局域网/Tailscale/NetBird 访问，不要直接暴露公网
+      - "${LEGION_PORT:-8930}:8930"
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      PORT: "8930"
+    volumes:
+      # 任务/频道/智能体注册表（SQLite）与成果文件，备份就备这个目录
+      - ./data:/data
+      # 可选：secret 文件目录（只读）。文件名 = secret_ref，内容 = 真实值
+      - ./secrets:/secrets:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8930/api/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

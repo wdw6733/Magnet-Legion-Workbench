@@ -1,0 +1,447 @@
+import { useEffect, useState, type ReactNode } from 'react';
+import { api, type Adapter, type Agent, type Task, type TaskStatus } from './api';
+
+export const ADAPTER_LABEL: Record<Adapter, string> = {
+  openai_compatible: 'OpenAI兼容 API',
+  muse_relay: '智能体 中转站工人',
+  launcher_bridge: 'PC 启动器拉取桥',
+  webhook_service: 'Webhook 服务',
+  mock: 'Mock 联调',
+};
+
+export const CONFIG_TEMPLATE: Record<Adapter, string> = {
+  openai_compatible: '{\n  "base_url": "http://<服务器地址>:xxxx/v1",\n  "model": "example-model",\n  "secret_ref": "API_GATEWAY_KEY"\n}',
+  muse_relay: '{\n  "relay_url": "http://<服务器地址>:<端口>",\n  "worker": "worker-1",\n  "scope": "video",\n  "secret_ref": "RELAY_LEADER_TOKEN"\n}',
+  launcher_bridge: '{\n  "bridge_url": "http://<服务器地址>:<端口>",\n  "account": "account-1",\n  "secret_ref": "BRIDGE_TOKEN"\n}',
+  webhook_service: '{\n  "webhook_url": "http://<服务器地址>:xxxx/hook",\n  "secret_ref": "WEBHOOK_SECRET"\n}',
+  mock: '{}',
+};
+
+const AVATAR_COLORS = ['#22d3ee', '#a78bfa', '#34d399', '#fbbf24', '#f472b6', '#60a5fa', '#fb923c', '#2dd4bf'];
+
+export function colorFor(name: string): string {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return AVATAR_COLORS[h % AVATAR_COLORS.length];
+}
+
+export function Avatar({ name, size = 34 }: { name: string; size?: number }) {
+  const c = colorFor(name || '?');
+  return (
+    <div
+      className="avatar"
+      style={{ width: size, height: size, background: `${c}26`, color: c, borderColor: `${c}55`, fontSize: size * 0.42 }}
+    >
+      {(name || '?').slice(0, 1).toUpperCase()}
+    </div>
+  );
+}
+
+export function healthDot(agent: Agent): { cls: string; label: string } {
+  if (!agent.enabled) return { cls: 'dot-off', label: '已停用' };
+  const h = (agent.health || '').toLowerCase();
+  if (h === 'online' || h === 'ok' || h === 'healthy') return { cls: 'dot-on', label: '在线' };
+  if (h === 'offline' || h === 'down' || h === 'error') return { cls: 'dot-err', label: '离线' };
+  return { cls: 'dot-unknown', label: agent.health || '未知' };
+}
+
+export const STATUS_META: Record<TaskStatus, { label: string; cls: string }> = {
+  pending_approval: { label: '待审批', cls: 'st-approval' },
+  queued: { label: '排队中', cls: 'st-queued' },
+  claimed: { label: '已认领', cls: 'st-claimed' },
+  running: { label: '执行中', cls: 'st-running' },
+  review: { label: '待验收', cls: 'st-review' },
+  done: { label: '已完成', cls: 'st-done' },
+  blocked: { label: '已阻塞', cls: 'st-blocked' },
+  failed: { label: '失败', cls: 'st-failed' },
+  cancelled: { label: '已取消', cls: 'st-cancelled' },
+};
+
+export function fmtTime(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  useEffect(() => {
+    const fn = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', fn);
+    return () => window.removeEventListener('keydown', fn);
+  }, [onClose]);
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className={`modal ${wide ? 'modal-wide' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <span>{title}</span>
+          <button className="icon-btn" onClick={onClose} aria-label="关闭">✕</button>
+        </div>
+        <div className="modal-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- 任务卡片 ---------------- */
+
+interface TaskCardProps {
+  task: Task;
+  agents: Agent[];
+  onChanged: () => void;
+  notify: (msg: string, isErr?: boolean) => void;
+}
+
+export function TaskCard({ task, agents, onChanged, notify }: TaskCardProps) {
+  const [expanded, setExpanded] = useState(task.status === 'review' || task.status === 'done');
+  const [busy, setBusy] = useState(false);
+  const [rerouteOpen, setRerouteOpen] = useState(false);
+  const meta = STATUS_META[task.status] || { label: task.status, cls: 'st-queued' };
+
+  async function act(fn: () => Promise<unknown>, okMsg: string) {
+    setBusy(true);
+    try {
+      await fn();
+      notify(okMsg);
+      onChanged();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '操作失败', true);
+    } finally {
+      setBusy(false);
+      setRerouteOpen(false);
+    }
+  }
+
+  const canReroute = ['queued', 'claimed', 'running', 'blocked', 'failed'].includes(task.status);
+  const canCancel = !['done', 'cancelled'].includes(task.status);
+
+  return (
+    <div className={`task-card ${meta.cls}-card`}>
+      <div className="task-head">
+        <span className="task-id">#{task.id}</span>
+        <span className={`badge ${meta.cls}`}>{meta.label}</span>
+        {task.needs_approval && <span className="badge badge-redline">红线审批</span>}
+        <span className="task-title">{task.title}</span>
+        <span className="task-time">{fmtTime(task.created_at)}</span>
+      </div>
+      <div className="task-meta">
+        <span>认领者：{task.agent_name || (task.agent_id ? `#${task.agent_id}` : '未认领')}</span>
+        {task.assign_mode && <span>方式：{{ auto: '自动认领', mention: '@指派', broadcast: '广播赛马' }[task.assign_mode]}</span>}
+        {task.priority != null && task.priority !== '' && <span>优先级：{String(task.priority)}</span>}
+        {(task.attempts ?? 0) > 1 && <span>第 {task.attempts} 次尝试</span>}
+        {(task.tags || []).map((t) => (
+          <span key={t} className="tag-chip">{t}</span>
+        ))}
+      </div>
+      {task.body && task.body !== task.title && <div className="task-body">{task.body}</div>}
+      {task.error && <div className="task-error">⚠ {task.error}</div>}
+
+      {(task.result || (task.events && task.events.length > 0) || (task.artifacts && task.artifacts.length > 0)) && (
+        <>
+          <button className="link-btn" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? '收起结果与过程 ▲' : '展开结果与过程 ▼'}
+          </button>
+          {expanded && (
+            <div className="task-detail">
+              {task.result && <pre className="task-result">{task.result}</pre>}
+              {task.artifacts && task.artifacts.length > 0 && (
+                <div className="task-artifacts">
+                  {task.artifacts.map((a, i) =>
+                    a.url ? (
+                      <a key={i} href={a.url} target="_blank" rel="noreferrer">📎 {a.name || a.url}</a>
+                    ) : (
+                      <span key={i}>📎 {a.name || a.path || '成果文件'}</span>
+                    ),
+                  )}
+                </div>
+              )}
+              {task.events && task.events.length > 0 && (
+                <ul className="task-events">
+                  {task.events.map((ev, i) => (
+                    <li key={ev.id ?? i}>
+                      <span className="ev-time">{fmtTime(ev.created_at)}</span>
+                      {ev.stage || ev.kind || '进展'}
+                      {ev.log || ev.detail ? `：${ev.log || ev.detail}` : ''}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      <div className="task-actions">
+        {task.status === 'pending_approval' && (
+          <>
+            <button className="btn btn-primary" disabled={busy}
+              onClick={() => act(() => api.approve(task.id, window.prompt('批准意见（可空）') || undefined), '已批准，任务开始派发')}>
+              ✓ 批准
+            </button>
+            <button className="btn btn-danger" disabled={busy}
+              onClick={() => {
+                const opinion = window.prompt('驳回理由');
+                if (opinion != null) void act(() => api.reject(task.id, opinion), '已驳回');
+              }}>
+              ✕ 驳回
+            </button>
+          </>
+        )}
+        {task.status === 'review' && (
+          <>
+            <button className="btn btn-primary" disabled={busy}
+              onClick={() => act(() => api.review(task.id, 'accept'), '验收通过')}>
+              ✓ 验收通过
+            </button>
+            <button className="btn btn-warn" disabled={busy}
+              onClick={() => {
+                const opinion = window.prompt('退回意见（说明哪里不合格）') || undefined;
+                void act(() => api.review(task.id, 'return', opinion), '已退回重做');
+              }}>
+              ↩ 退回
+            </button>
+          </>
+        )}
+        {canReroute && (
+          <div className="reroute-wrap">
+            <button className="btn" disabled={busy} onClick={() => setRerouteOpen((v) => !v)}>⇄ 改派</button>
+            {rerouteOpen && (
+              <div className="reroute-menu">
+                <button onClick={() => act(() => api.reroute(task.id), '已改派（自动选人）')}>自动选人（换未试过的）</button>
+                {agents.filter((a) => a.enabled && a.id !== task.agent_id).map((a) => (
+                  <button key={a.id} onClick={() => act(() => api.reroute(task.id, a.id), `已改派给 ${a.name}`)}>
+                    <span className={`dot ${healthDot(a).cls}`} /> {a.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {canCancel && (
+          <button className="btn btn-ghost-danger" disabled={busy}
+            onClick={() => {
+              if (window.confirm(`取消任务 #${task.id}「${task.title}」？`)) void act(() => api.cancel(task.id), '任务已取消');
+            }}>
+            取消任务
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- 智能体管理抽屉 ---------------- */
+
+interface AgentManagerProps {
+  agents: Agent[];
+  onClose: () => void;
+  onChanged: () => void;
+  notify: (msg: string, isErr?: boolean) => void;
+}
+
+interface AgentForm {
+  id?: number;
+  name: string;
+  adapter: Adapter;
+  role: string;
+  tags: string;
+  concurrency: number;
+  weight: number;
+  config: string;
+}
+
+const emptyForm = (): AgentForm => ({
+  name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
+  config: CONFIG_TEMPLATE.openai_compatible,
+});
+
+export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
+  const [form, setForm] = useState<AgentForm | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [tokenShown, setTokenShown] = useState<{ agent: string; token: string } | null>(null);
+  const [pingResult, setPingResult] = useState<Record<number, string>>({});
+
+  function startEdit(a: Agent) {
+    setForm({
+      id: a.id,
+      name: a.name,
+      adapter: a.adapter,
+      role: a.role || '',
+      tags: (a.tags || []).join(', '),
+      concurrency: a.concurrency ?? 1,
+      weight: a.weight ?? 1,
+      config: JSON.stringify(a.config_public || {}, null, 2),
+    });
+  }
+
+  async function save() {
+    if (!form) return;
+    if (!form.name.trim()) return notify('请填智能体名称', true);
+    let config: Record<string, unknown>;
+    try {
+      config = JSON.parse(form.config || '{}') as Record<string, unknown>;
+    } catch {
+      return notify('配置 JSON 格式不对，请检查', true);
+    }
+    const payload = {
+      name: form.name.trim(),
+      adapter: form.adapter,
+      role: form.role,
+      tags: form.tags.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean),
+      concurrency: Number(form.concurrency) || 1,
+      weight: Number(form.weight) || 1,
+      config,
+    };
+    setBusy(true);
+    try {
+      if (form.id != null) await api.updateAgent(form.id, payload);
+      else await api.createAgent(payload);
+      notify(form.id != null ? '智能体已更新' : '智能体已加入军团');
+      setForm(null);
+      onChanged();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '保存失败', true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggle(a: Agent) {
+    try {
+      await api.updateAgent(a.id, { enabled: !a.enabled });
+      notify(a.enabled ? `已停用 ${a.name}` : `已启用 ${a.name}`);
+      onChanged();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '操作失败', true);
+    }
+  }
+
+  async function remove(a: Agent) {
+    if (!window.confirm(`删除智能体「${a.name}」？其历史任务记录保留。`)) return;
+    try {
+      await api.deleteAgent(a.id);
+      notify(`已删除 ${a.name}`);
+      onChanged();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '删除失败', true);
+    }
+  }
+
+  async function genToken(a: Agent) {
+    if (!window.confirm(`为「${a.name}」生成新回调 token？旧 token 立即失效，新 token 只显示一次。`)) return;
+    try {
+      const { token } = await api.agentToken(a.id);
+      setTokenShown({ agent: a.name, token });
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '生成失败', true);
+    }
+  }
+
+  async function ping(a: Agent) {
+    setPingResult((m) => ({ ...m, [a.id]: '检测中…' }));
+    try {
+      const r = await api.agentPing(a.id);
+      setPingResult((m) => ({ ...m, [a.id]: `${r.ok ? '✓' : '✕'} ${r.detail || (r.ok ? '正常' : '异常')}` }));
+      onChanged();
+    } catch (e) {
+      setPingResult((m) => ({ ...m, [a.id]: `✕ ${e instanceof Error ? e.message : '失败'}` }));
+    }
+  }
+
+  return (
+    <div className="drawer-mask" onClick={onClose}>
+      <div className="drawer" onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-head">
+          <span>🤖 智能体管理（{agents.length}）</span>
+          <div>
+            <button className="btn btn-primary btn-sm" onClick={() => setForm(emptyForm())}>＋ 新增</button>
+            <button className="icon-btn" onClick={onClose} aria-label="关闭">✕</button>
+          </div>
+        </div>
+
+        {form && (
+          <div className="agent-form">
+            <div className="form-title">{form.id != null ? `编辑：${form.name}` : '新增智能体'}</div>
+            <label>名称<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="如：API 网关 / worker-1 / 文案智能体号池" /></label>
+            <label>接入类型
+              <select
+                value={form.adapter}
+                onChange={(e) => {
+                  const adapter = e.target.value as Adapter;
+                  setForm({ ...form, adapter, config: form.id == null ? CONFIG_TEMPLATE[adapter] : form.config });
+                }}
+              >
+                {(Object.keys(ADAPTER_LABEL) as Adapter[]).map((k) => (
+                  <option key={k} value={k}>{ADAPTER_LABEL[k]}</option>
+                ))}
+              </select>
+            </label>
+            <label>角色说明<input value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} placeholder="如：视频创作与长任务，画面质量优先" /></label>
+            <label>能力标签（逗号分隔）<input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="video, 长任务, 文件" /></label>
+            <div className="form-row">
+              <label>并发上限<input type="number" min={1} value={form.concurrency} onChange={(e) => setForm({ ...form, concurrency: Number(e.target.value) })} /></label>
+              <label>路由权重<input type="number" step="0.1" min={0} value={form.weight} onChange={(e) => setForm({ ...form, weight: Number(e.target.value) })} /></label>
+            </div>
+            <label>配置 JSON（密钥只写 secret_ref 引用名，真实值放容器环境变量）
+              <textarea rows={6} spellCheck={false} value={form.config} onChange={(e) => setForm({ ...form, config: e.target.value })} />
+            </label>
+            <div className="form-actions">
+              <button className="btn" onClick={() => setForm(null)}>取消</button>
+              <button className="btn btn-primary" disabled={busy} onClick={save}>{busy ? '保存中…' : '保存'}</button>
+            </div>
+          </div>
+        )}
+
+        <div className="agent-admin-list">
+          {agents.map((a) => {
+            const dot = healthDot(a);
+            return (
+              <div key={a.id} className={`agent-admin ${a.enabled ? '' : 'agent-disabled'}`}>
+                <div className="agent-admin-main">
+                  <Avatar name={a.name} />
+                  <div className="agent-admin-info">
+                    <div className="agent-admin-name">
+                      <span className={`dot ${dot.cls}`} title={dot.label} /> {a.name}
+                      <span className="adapter-chip">{ADAPTER_LABEL[a.adapter] || a.adapter}</span>
+                    </div>
+                    <div className="agent-admin-sub">
+                      {a.role || '未填角色'} · 运行中 {a.running ?? 0}/{a.concurrency ?? 1}
+                      {a.last_heartbeat ? ` · 心跳 ${fmtTime(a.last_heartbeat)}` : ''}
+                    </div>
+                    <div className="tag-row">{(a.tags || []).map((t) => <span key={t} className="tag-chip">{t}</span>)}</div>
+                    {pingResult[a.id] && <div className="ping-result">{pingResult[a.id]}</div>}
+                  </div>
+                </div>
+                <div className="agent-admin-actions">
+                  <button className="btn btn-sm" onClick={() => ping(a)}>Ping</button>
+                  <button className="btn btn-sm" onClick={() => genToken(a)}>生成Token</button>
+                  <button className="btn btn-sm" onClick={() => startEdit(a)}>编辑</button>
+                  <button className="btn btn-sm" onClick={() => toggle(a)}>{a.enabled ? '停用' : '启用'}</button>
+                  <button className="btn btn-sm btn-ghost-danger" onClick={() => remove(a)}>删除</button>
+                </div>
+              </div>
+            );
+          })}
+          {agents.length === 0 && <div className="empty-hint">还没有智能体，点「＋ 新增」把 API网关、中转站工人、文案智能体 等接进来。</div>}
+        </div>
+      </div>
+
+      {tokenShown && (
+        <Modal title={`回调 Token — ${tokenShown.agent}`} onClose={() => setTokenShown(null)}>
+          <p className="modal-note">只显示这一次，后端只存哈希。智能体回调时放请求头 <code>X-Agent-Token</code>。</p>
+          <div className="token-box">{tokenShown.token}</div>
+          <div className="form-actions">
+            <button className="btn btn-primary" onClick={() => {
+              void navigator.clipboard?.writeText(tokenShown.token);
+              notify('Token 已复制');
+            }}>复制</button>
+            <button className="btn" onClick={() => setTokenShown(null)}>我已保存</button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

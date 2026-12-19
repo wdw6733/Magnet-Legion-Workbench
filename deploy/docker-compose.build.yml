@@ -1,0 +1,35 @@
+# Magnet Legion Workbench —— 本地构建版（不走 GHCR，自己 build 镜像）
+#
+# 用法（在仓库根目录执行）：
+#   cp .env.example .env
+#   mkdir -p data secrets
+#   docker compose -f deploy/docker-compose.build.yml up -d --build
+#
+# 构建上下文是仓库根目录，Dockerfile 用根目录的多阶段 Dockerfile：
+# 先 node 构建 web/ 前端，再把 server/ 后端 + web/dist 打进运行时镜像。
+# （server/Dockerfile 是后端单独调试用的，不参与这里。）
+
+services:
+  legion:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: magnet-legion-workbench:local
+    container_name: magnet-legion-workbench
+    restart: unless-stopped
+    ports:
+      - "${LEGION_PORT:-8930}:8930"
+    env_file:
+      - ../.env
+    environment:
+      DATA_DIR: /data
+      PORT: "8930"
+    volumes:
+      - ../data:/data
+      - ../secrets:/secrets:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8930/api/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

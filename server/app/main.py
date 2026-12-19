@@ -1,0 +1,1062 @@
+"""Agent 军团工作台 v0.1 容器后端。
+
+FastAPI + SQLite(WAL)。契约见 docs/api-contract.md。
+密钥只存 secret_ref 引用名，真实值从环境变量读，永不进 DB/日志/响应。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from . import __version__
+
+ADAPTERS = {"openai_compatible", "muse_relay", "launcher_bridge", "webhook_service", "mock"}
+# 红线关键词：命中进 pending_approval（对外发布/付款/删数据/明文凭据/危险命令）
+REDLINE_KEYWORDS = [
+    "发布", "付款", "支付", "下单", "转账", "删除数据", "删数据", "清空数据库",
+    "明文密码", "明文凭据", "明文密钥", "危险命令", "rm -rf", "drop table",
+    "格式化磁盘", "删库",
+]
+MAX_ATTEMPTS = 3
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
+    return f"pbkdf2_sha256$200000${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        _, iters, salt_hex, dk_hex = stored.split("$")
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), int(iters))
+        return hmac.compare_digest(dk.hex(), dk_hex)
+    except Exception:
+        return False
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- DB layer
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, created_at TEXT);
+CREATE TABLE IF NOT EXISTS channels(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT DEFAULT '',
+  default_tags TEXT DEFAULT '[]', sort INTEGER DEFAULT 0, created_at TEXT);
+CREATE TABLE IF NOT EXISTS agents(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, adapter TEXT NOT NULL,
+  role TEXT DEFAULT '', tags TEXT DEFAULT '[]', enabled INTEGER DEFAULT 0,
+  health TEXT DEFAULT 'unknown', concurrency INTEGER DEFAULT 1, weight REAL DEFAULT 1.0,
+  last_heartbeat TEXT, config TEXT DEFAULT '{}', token_hash TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER NOT NULL,
+  author_type TEXT NOT NULL, author_id INTEGER, author_name TEXT DEFAULT '',
+  body TEXT NOT NULL, created_at TEXT);
+CREATE TABLE IF NOT EXISTS tasks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER NOT NULL,
+  title TEXT NOT NULL, body TEXT DEFAULT '', tags TEXT DEFAULT '[]',
+  priority INTEGER DEFAULT 0, assign_mode TEXT DEFAULT 'auto',
+  status TEXT DEFAULT 'queued', agent_id INTEGER, parent_id INTEGER,
+  result TEXT, error TEXT, needs_approval INTEGER DEFAULT 0,
+  attempts INTEGER DEFAULT 0, attempted TEXT DEFAULT '[]',
+  artifacts TEXT DEFAULT '[]', created_at TEXT, updated_at TEXT,
+  claimed_at TEXT, last_heartbeat TEXT, finished_at TEXT);
+CREATE TABLE IF NOT EXISTS task_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
+  kind TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT);
+"""
+
+
+class DB:
+    def __init__(self, data_dir: str):
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+        self.path = str(Path(data_dir) / "workbench.db")
+        self.lock = threading.Lock()
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self.lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self.conn.executescript(SCHEMA)
+            self.conn.commit()
+
+    def q(self, sql: str, args: tuple = ()) -> list[dict]:
+        with self.lock:
+            return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def one(self, sql: str, args: tuple = ()) -> Optional[dict]:
+        rows = self.q(sql, args)
+        return rows[0] if rows else None
+
+    def x(self, sql: str, args: tuple = ()) -> int:
+        with self.lock:
+            cur = self.conn.execute(sql, args)
+            self.conn.commit()
+            return cur.lastrowid
+
+
+def jload(v: Any, default: Any) -> Any:
+    if v is None:
+        return default
+    if isinstance(v, (list, dict)):
+        return v
+    try:
+        return json.loads(v)
+    except Exception:
+        return default
+
+
+# ---------------------------------------------------------------- seeds
+SEED_CHANNELS = [
+    ("总指挥", "🎯", []),
+    ("视频创作", "🎬", ["video"]),
+    ("软件开发", "💻", ["dev", "code"]),
+    ("自媒体", "📣", ["media", "writing"]),
+    ("社区运营", "🛒", ["community", "ops"]),
+    ("电商运营", "🛍️", ["commerce", "ops"]),
+    ("服务器运维", "🖥️", ["ops", "server"]),
+]
+
+
+def seed(db: DB) -> None:
+    """只在空库时写入种子频道与智能体模板。"""
+    if db.one("SELECT id FROM channels LIMIT 1"):
+        return
+    ts = now_iso()
+    for i, (name, icon, tags) in enumerate(SEED_CHANNELS):
+        db.x("INSERT INTO channels(name,icon,default_tags,sort,created_at) VALUES(?,?,?,?,?)",
+             (name, icon, json.dumps(tags), i, ts))
+    # 默认只放通用示例模板，不预置任何个人账号/服务信息；真实成员由使用者自行添加
+    agents: list[tuple] = [
+        ("API智能体示例", "openai_compatible", "OpenAI 兼容接口示例：填 base_url/model 后启用",
+         ["text", "dev", "code"], 0, "unknown", 2, 1.0,
+         {"base_url": "", "model": "", "secret_ref": ""}),
+        ("中转站工人示例", "muse_relay", "中转站工人示例：填 relay_url/worker 后启用",
+         ["video", "long-task", "files"], 0, "unknown", 1, 1.0,
+         {"relay_url": "", "worker": "", "scope": "", "secret_ref": ""}),
+        ("PC桥账号示例", "launcher_bridge", "PC 拉取桥账号示例：填 bridge_url/account 后启用",
+         ["window", "files", "long-task"], 0, "unknown", 1, 1.0,
+         {"bridge_url": "", "account": "", "secret_ref": ""}),
+        ("Webhook服务示例", "webhook_service", "Webhook 服务示例：填 webhook_url 后启用",
+         ["ops", "server"], 0, "unknown", 1, 1.0, {"webhook_url": "", "secret_ref": ""}),
+        ("Mock示例智能体", "mock", "联调示例：自动认领并返回模拟结果，正式使用请禁用",
+         ["general", "video", "dev", "code", "media", "writing", "text", "ops",
+          "community", "commerce", "server", "long-task", "files"],
+         1, "online", 5, 0.5, {}),
+    ]
+    for name, adapter, role, tags, enabled, health, conc, weight, config in agents:
+        db.x("INSERT INTO agents(name,adapter,role,tags,enabled,health,concurrency,weight,config,created_at)"
+             " VALUES(?,?,?,?,?,?,?,?,?,?)",
+             (name, adapter, role, json.dumps(tags), enabled, health, conc, weight,
+              json.dumps(config), ts))
+
+
+# ---------------------------------------------------------------- serializers
+def pub_channel(r: dict) -> dict:
+    return {"id": r["id"], "name": r["name"], "icon": r["icon"],
+            "default_tags": jload(r["default_tags"], []), "sort": r["sort"]}
+
+
+def pub_config(config: dict) -> dict:
+    """config_public：保留 secret_ref 引用名，剔除任何疑似密钥值字段。"""
+    out = {}
+    for k, v in (config or {}).items():
+        lk = k.lower()
+        if lk != "secret_ref" and any(s in lk for s in ("secret", "password", "token", "api_key", "apikey")):
+            continue
+        out[k] = v
+    return out
+
+
+def pub_agent(db: DB, r: dict) -> dict:
+    running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running')",
+                     (r["id"],))["c"]
+    return {"id": r["id"], "name": r["name"], "adapter": r["adapter"], "role": r["role"],
+            "tags": jload(r["tags"], []), "enabled": bool(r["enabled"]), "health": r["health"],
+            "concurrency": r["concurrency"], "running": running, "weight": r["weight"],
+            "last_heartbeat": r["last_heartbeat"],
+            "config_public": pub_config(jload(r["config"], {}))}
+
+
+def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
+    agent_name = None
+    if r.get("agent_id"):
+        a = db.one("SELECT name FROM agents WHERE id=?", (r["agent_id"],))
+        agent_name = a["name"] if a else None
+    t = {"id": r["id"], "channel_id": r["channel_id"], "title": r["title"], "body": r["body"],
+         "tags": jload(r["tags"], []), "priority": r["priority"], "assign_mode": r["assign_mode"],
+         "status": r["status"], "agent_id": r["agent_id"], "agent_name": agent_name,
+         "parent_id": r.get("parent_id"), "result": r["result"], "error": r["error"],
+         "created_at": r["created_at"], "updated_at": r["updated_at"],
+         "claimed_at": r["claimed_at"], "finished_at": r["finished_at"],
+         "attempts": r["attempts"], "needs_approval": bool(r["needs_approval"]),
+         "artifacts": jload(r.get("artifacts"), [])}
+    if detail:
+        t["events"] = db.q("SELECT id,kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id",
+                           (r["id"],))
+    return t
+
+
+def pub_message(r: dict) -> dict:
+    return {"id": r["id"], "channel_id": r["channel_id"], "author_type": r["author_type"],
+            "author_id": r["author_id"], "author_name": r["author_name"],
+            "body": r["body"], "created_at": r["created_at"]}
+
+
+# ---------------------------------------------------------------- request models
+class SetupIn(BaseModel):
+    password: str
+
+class LoginIn(BaseModel):
+    password: str
+
+class ChannelIn(BaseModel):
+    name: str
+    icon: str = ""
+    default_tags: list[str] = Field(default_factory=list)
+
+class ChannelPatch(BaseModel):
+    name: Optional[str] = None
+    icon: Optional[str] = None
+    default_tags: Optional[list[str]] = None
+    sort: Optional[int] = None
+
+class AgentIn(BaseModel):
+    name: str
+    adapter: str
+    role: str = ""
+    tags: list[str] = Field(default_factory=list)
+    concurrency: int = 1
+    weight: float = 1.0
+    enabled: bool = False
+    config: dict = Field(default_factory=dict)
+
+class AgentPatch(BaseModel):
+    name: Optional[str] = None
+    adapter: Optional[str] = None
+    role: Optional[str] = None
+    tags: Optional[list[str]] = None
+    concurrency: Optional[int] = None
+    weight: Optional[float] = None
+    enabled: Optional[bool] = None
+    health: Optional[str] = None
+    config: Optional[dict] = None
+
+class MessageIn(BaseModel):
+    body: str
+
+class TaskIn(BaseModel):
+    channel_id: int
+    title: str
+    body: str = ""
+    tags: list[str] = Field(default_factory=list)
+    priority: int = 1
+    assign_mode: str = "auto"
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def _priority_from_str(cls, v):
+        # 前端发送 low|normal|high|urgent，统一映射为整数存库
+        if isinstance(v, str):
+            return {"low": 0, "normal": 1, "high": 2, "urgent": 3}.get(v.lower(), 1)
+        return v
+    agent_id: Optional[int] = None
+    needs_approval: bool = False
+
+class OpinionIn(BaseModel):
+    opinion: str = ""
+
+class RerouteIn(BaseModel):
+    agent_id: Optional[int] = None
+
+class ReviewIn(BaseModel):
+    action: str
+    opinion: str = ""
+
+class HeartbeatIn(BaseModel):
+    stage: str = ""
+
+class ProgressIn(BaseModel):
+    stage: str = ""
+    log: str = ""
+
+class CompleteIn(BaseModel):
+    result: str = ""
+    artifact_urls: list[str] = Field(default_factory=list)
+
+class ReasonIn(BaseModel):
+    reason: str = ""
+
+
+# ---------------------------------------------------------------- app factory
+def create_app(data_dir: Optional[str] = None) -> FastAPI:
+    data_dir = data_dir or os.environ.get("DATA_DIR", "/data")
+    lease_seconds = int(os.environ.get("LEASE_SECONDS", "1800"))
+    db = DB(data_dir)
+    seed(db)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        task = asyncio.create_task(lease_patrol())
+        yield
+        task.cancel()
+
+    app = FastAPI(title="Magnet Legion Workbench", version=__version__, lifespan=lifespan)
+    app.state.db = db
+    app.state.subscribers: set[asyncio.Queue] = set()
+
+    # ---------- helpers ----------
+    def publish(event: str, data: dict) -> None:
+        for q in list(app.state.subscribers):
+            try:
+                q.put_nowait((event, data))
+            except Exception:
+                pass
+
+    def add_message(channel_id: int, author_type: str, author_id: Optional[int],
+                    author_name: str, body: str) -> dict:
+        mid = db.x("INSERT INTO messages(channel_id,author_type,author_id,author_name,body,created_at)"
+                   " VALUES(?,?,?,?,?,?)", (channel_id, author_type, author_id, author_name, body, now_iso()))
+        msg = pub_message(db.one("SELECT * FROM messages WHERE id=?", (mid,)))
+        publish("message.created", msg)
+        return msg
+
+    def add_event(task_id: int, kind: str, detail: str = "") -> None:
+        db.x("INSERT INTO task_events(task_id,kind,detail,created_at) VALUES(?,?,?,?)",
+             (task_id, kind, detail[:2000], now_iso()))
+
+    def get_task(task_id: int) -> dict:
+        r = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
+        if not r:
+            raise HTTPException(404, "task not found")
+        return r
+
+    def set_task(task_id: int, **fields: Any) -> dict:
+        fields["updated_at"] = now_iso()
+        cols = ",".join(f"{k}=?" for k in fields)
+        db.x(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
+        r = get_task(task_id)
+        publish("task.updated", pub_task(db, r))
+        return r
+
+    def require_auth(authorization: str = Header(default="")) -> None:
+        if not authorization.startswith("Bearer "):
+            raise HTTPException(401, "unauthorized")
+        row = db.one("SELECT token_hash FROM sessions WHERE token_hash=?",
+                     (token_hash(authorization[7:]),))
+        if not row:
+            raise HTTPException(401, "unauthorized")
+
+    def require_agent(x_agent_token: str = Header(default="")) -> dict:
+        if not x_agent_token:
+            raise HTTPException(401, "missing X-Agent-Token")
+        a = db.one("SELECT * FROM agents WHERE token_hash=?", (token_hash(x_agent_token),))
+        if not a:
+            raise HTTPException(401, "invalid agent token")
+        return a
+
+    # ---------- routing ----------
+    def required_tags(task: dict) -> list[str]:
+        tags = jload(task["tags"], [])
+        if tags:
+            return tags
+        ch = db.one("SELECT default_tags FROM channels WHERE id=?", (task["channel_id"],))
+        return jload(ch["default_tags"], []) if ch else []
+
+    def score_agent(agent: dict, req: list[str]) -> Optional[float]:
+        """能力硬匹配：有要求标签时必须至少命中一个；再按覆盖率/权重/健康/成功率/负载打分。"""
+        if not agent["enabled"] or agent["health"] in ("offline", "unhealthy"):
+            return None
+        running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running')",
+                         (agent["id"],))["c"]
+        if running >= max(1, agent["concurrency"]):
+            return None
+        tags = set(jload(agent["tags"], []))
+        if req:
+            hit = len(tags & set(req))
+            if hit == 0:
+                return None
+            coverage = hit / len(req)
+        else:
+            coverage = 0.5
+        hist = db.one("SELECT SUM(status='done') d, SUM(status='failed') f FROM tasks WHERE agent_id=?",
+                      (agent["id"],))
+        done, failed = hist["d"] or 0, hist["f"] or 0
+        success = (done / (done + failed)) if (done + failed) else 0.5
+        health_bonus = 10 if agent["health"] == "online" else 3
+        return coverage * 50 + float(agent["weight"]) * 10 + success * 20 + health_bonus - running * 2
+
+    def eligible_agents(task: dict, exclude: set[int]) -> list[tuple[float, dict]]:
+        req = required_tags(task)
+        scored = []
+        for a in db.q("SELECT * FROM agents"):
+            if a["id"] in exclude:
+                continue
+            s = score_agent(a, req)
+            if s is not None:
+                scored.append((s, a))
+        scored.sort(key=lambda x: -x[0])
+        return scored
+
+    def assign(task: dict, agent: dict) -> dict:
+        attempted = jload(task["attempted"], [])
+        if agent["id"] not in attempted:
+            attempted.append(agent["id"])
+        r = set_task(task["id"], status="claimed", agent_id=agent["id"],
+                     claimed_at=now_iso(), last_heartbeat=now_iso(), error=None,
+                     attempts=task["attempts"] + 1, attempted=json.dumps(attempted))
+        add_event(task["id"], "claimed", f"认领：{agent['name']}")
+        add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                    f"接单 ✅ 「{task['title']}」交给我（{agent['role'] or agent['adapter']}）")
+        return r
+
+    def dispatch(task: dict, bg: Optional[BackgroundTasks] = None,
+                 force_agent_id: Optional[int] = None) -> dict:
+        """按 assign_mode 派发；返回更新后的任务行。执行走后台任务。"""
+        def schedule(tid: int) -> None:
+            if bg is not None:
+                bg.add_task(execute_task, tid)
+            else:
+                try:
+                    asyncio.get_running_loop().create_task(execute_task(tid))
+                except RuntimeError:
+                    pass
+
+        if force_agent_id is not None or task["assign_mode"] == "mention":
+            aid = force_agent_id if force_agent_id is not None else task["agent_id"]
+            agent = db.one("SELECT * FROM agents WHERE id=?", (aid,)) if aid else None
+            if not agent:
+                r = set_task(task["id"], status="queued", agent_id=None)
+                add_message(task["channel_id"], "system", None, "系统",
+                            f"任务「{task['title']}」指定的智能体不存在，已排队等待改派。")
+                return r
+            if not agent["enabled"] or agent["health"] in ("offline", "unhealthy"):
+                r = set_task(task["id"], status="queued", agent_id=agent["id"])
+                add_message(task["channel_id"], "system", None, "系统",
+                            f"@{agent['name']} 当前未启用/离线，任务「{task['title']}」已挂起排队，请启用后改派。")
+                return r
+            r = assign(task, agent)
+            schedule(r["id"])
+            return r
+
+        if task["assign_mode"] == "broadcast" and not task.get("parent_id"):
+            cands = eligible_agents(task, exclude=set())
+            if not cands:
+                r = set_task(task["id"], status="queued")
+                add_message(task["channel_id"], "system", None, "系统",
+                            f"广播任务「{task['title']}」暂无合格成员（能力/启用/并发），已排队。")
+                return r
+            parent = set_task(task["id"], status="running")
+            for _s, agent in cands:
+                cid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,"
+                           "parent_id,needs_approval,created_at,updated_at) VALUES(?,?,?,?,?,'broadcast',"
+                           "'queued',?,0,?,?)",
+                           (task["channel_id"], task["title"], task["body"], task["tags"],
+                            task["priority"], task["id"], now_iso(), now_iso()))
+                child = assign(get_task(cid), agent)
+                schedule(child["id"])
+            add_message(task["channel_id"], "system", None, "系统",
+                        f"广播任务「{task['title']}」已派给 {len(cands)} 位成员并行处理。")
+            return get_task(parent["id"])
+
+        # auto
+        exclude = set(jload(task["attempted"], []))
+        cands = eligible_agents(task, exclude=exclude)
+        if not cands:
+            r = set_task(task["id"], status="queued", agent_id=None)
+            add_message(task["channel_id"], "system", None, "系统",
+                        f"任务「{task['title']}」暂无合格成员认领（能力标签/启用/健康/并发），已排队等待。")
+            return r
+        r = assign(task, cands[0][1])
+        schedule(r["id"])
+        return r
+
+    # ---------- execution adapters ----------
+    def secret_for(config: dict) -> tuple[Optional[str], Optional[str]]:
+        """返回 (secret, error)。secret_ref 为空表示无密钥；引用了但环境变量缺失则报错。"""
+        ref = (config or {}).get("secret_ref") or ""
+        if not ref:
+            return None, None
+        val = os.environ.get(ref)
+        if not val:
+            return None, f"缺少环境变量 {ref}（secret_ref 指向的密钥未配置）"
+        return val, None
+
+    async def fail_and_maybe_reroute(task: dict, reason: str, auto_reroute: bool = True) -> None:
+        r = set_task(task["id"], status="failed", error=reason, finished_at=now_iso())
+        add_event(task["id"], "failed", reason)
+        agent = db.one("SELECT name FROM agents WHERE id=?", (task["agent_id"],)) if task["agent_id"] else None
+        add_message(task["channel_id"], "system", None, "系统",
+                    f"任务「{task['title']}」执行失败（{agent['name'] if agent else '-'}）：{reason}")
+        if auto_reroute and task["attempts"] < MAX_ATTEMPTS and task["assign_mode"] != "mention":
+            cands = eligible_agents(r, exclude=set(jload(r["attempted"], [])))
+            if cands:
+                add_message(task["channel_id"], "system", None, "系统",
+                            f"任务「{task['title']}」自动改派给 {cands[0][1]['name']}。")
+                child = assign(get_task(task["id"]), cands[0][1])
+                await execute_task(child["id"], auto_reroute=False)
+
+    async def block_task(task: dict, reason: str) -> None:
+        set_task(task["id"], status="blocked", error=reason)
+        add_event(task["id"], "blocked", reason)
+        add_message(task["channel_id"], "system", None, "系统",
+                    f"任务「{task['title']}」已阻塞：{reason}")
+
+    async def execute_task(task_id: int, auto_reroute: bool = True) -> None:
+        task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
+        if not task or task["status"] in ("cancelled", "done", "review", "pending_approval"):
+            return
+        agent = db.one("SELECT * FROM agents WHERE id=?", (task["agent_id"],)) if task["agent_id"] else None
+        if not agent:
+            return
+        config = jload(agent["config"], {})
+        adapter = agent["adapter"]
+        set_task(task_id, status="running", last_heartbeat=now_iso())
+        add_event(task_id, "started", f"{agent['name']} 开始执行（{adapter}）")
+        try:
+            if adapter == "mock":
+                await asyncio.sleep(1)
+                result = (f"【Mock 示例结果】任务「{task['title']}」已由 {agent['name']} 模拟完成。\n"
+                          f"正文摘要：{(task['body'] or '')[:200]}")
+                set_task(task_id, status="review", result=result, error=None)
+                add_event(task_id, "completed", "mock 完成，进入待验收")
+                add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                            f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
+                return
+
+            if adapter == "openai_compatible":
+                base = (config.get("base_url") or "").rstrip("/")
+                model = config.get("model") or ""
+                missing = [k for k, v in (("base_url", base), ("model", model)) if not v]
+                if missing:
+                    await block_task(get_task(task_id),
+                                     f"{agent['name']} 配置缺失：{', '.join(missing)}，请在智能体配置中补齐。")
+                    return
+                secret, err = secret_for(config)
+                if err:
+                    await block_task(get_task(task_id), f"{agent['name']} {err}。")
+                    return
+                headers = {"Content-Type": "application/json"}
+                if secret:
+                    headers["Authorization"] = f"Bearer {secret}"
+                payload = {"model": model, "messages": [
+                    {"role": "system", "content": agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。"},
+                    {"role": "user", "content": f"# {task['title']}\n\n{task['body']}"}]}
+                async with httpx.AsyncClient(timeout=120) as client:
+                    resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"上游 HTTP {resp.status_code}：{resp.text[:300]}")
+                data = resp.json()
+                result = data["choices"][0]["message"]["content"]
+                set_task(task_id, status="review", result=result, error=None)
+                add_event(task_id, "completed", "模型返回，进入待验收")
+                add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                            f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
+                return
+
+            # 入队式适配器：POST 到配置地址，成功后 running 等回调
+            url_key = {"muse_relay": "relay_url", "launcher_bridge": "bridge_url",
+                       "webhook_service": "webhook_url"}[adapter]
+            url = config.get(url_key) or ""
+            if not url:
+                await block_task(get_task(task_id),
+                                 f"{agent['name']} 配置缺失：{url_key} 未配置，无法入队派发。")
+                return
+            secret, err = secret_for(config)
+            if err:
+                await block_task(get_task(task_id), f"{agent['name']} {err}。")
+                return
+            headers = {"Content-Type": "application/json"}
+            if secret:
+                headers["Authorization"] = f"Bearer {secret}"
+            payload = {"task_id": task_id, "channel_id": task["channel_id"],
+                       "title": task["title"], "body": task["body"],
+                       "tags": jload(task["tags"], []), "priority": task["priority"],
+                       "agent": agent["name"], "config_public": pub_config(config),
+                       "callback": {"heartbeat": f"/api/agent/tasks/{task_id}/heartbeat",
+                                    "progress": f"/api/agent/tasks/{task_id}/progress",
+                                    "complete": f"/api/agent/tasks/{task_id}/complete",
+                                    "fail": f"/api/agent/tasks/{task_id}/fail",
+                                    "blocked": f"/api/agent/tasks/{task_id}/blocked"}}
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"入队接口 HTTP {resp.status_code}：{resp.text[:300]}")
+            set_task(task_id, status="running", last_heartbeat=now_iso(), error=None)
+            add_event(task_id, "enqueued", f"已入队到 {agent['name']}，等待回调")
+            return
+        except Exception as e:  # noqa: BLE001 - 失败统一进 failed 并尝试改派
+            await fail_and_maybe_reroute(get_task(task_id), str(e)[:500], auto_reroute=auto_reroute)
+
+    async def lease_patrol() -> None:
+        interval = int(os.environ.get("LEASE_CHECK_SECONDS", "30"))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                cutoff = time.time() - lease_seconds
+                rows = db.q("SELECT * FROM tasks WHERE status IN ('claimed','running')"
+                            " AND NOT (assign_mode='broadcast' AND parent_id IS NULL)")
+                for r in rows:
+                    ref = r["last_heartbeat"] or r["claimed_at"] or r["updated_at"]
+                    try:
+                        ts = datetime.fromisoformat(ref).timestamp()
+                    except Exception:
+                        continue
+                    if ts >= cutoff:
+                        continue
+                    if r["attempts"] >= MAX_ATTEMPTS:
+                        set_task(r["id"], status="failed", finished_at=now_iso(),
+                                 error=f"认领租约超时（>{lease_seconds}s 无心跳）且已达尝试上限")
+                        add_event(r["id"], "lease_expired", "尝试上限，标记 failed")
+                        add_message(r["channel_id"], "system", None, "系统",
+                                    f"任务「{r['title']}」租约超时且尝试已达上限，已标记失败。")
+                    else:
+                        add_event(r["id"], "lease_expired", "释放并改派")
+                        add_message(r["channel_id"], "system", None, "系统",
+                                    f"任务「{r['title']}」认领租约超时，释放回池改派。")
+                        set_task(r["id"], status="queued", agent_id=None)
+                        dispatch(get_task(r["id"]))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    # ---------- auth ----------
+    @app.get("/api/auth/status")
+    def auth_status():
+        return {"setup_done": db.one("SELECT value FROM meta WHERE key='leader_password'") is not None}
+
+    @app.post("/api/auth/setup")
+    def auth_setup(body: SetupIn):
+        if db.one("SELECT value FROM meta WHERE key='leader_password'"):
+            raise HTTPException(409, "already setup")
+        if len(body.password) < 6:
+            raise HTTPException(400, "password too short (min 6)")
+        db.x("INSERT INTO meta(key,value) VALUES('leader_password',?)", (hash_password(body.password),))
+        return {"ok": True}
+
+    @app.post("/api/auth/login")
+    def auth_login(body: LoginIn):
+        row = db.one("SELECT value FROM meta WHERE key='leader_password'")
+        if not row:
+            raise HTTPException(409, "not setup yet")
+        if not verify_password(body.password, row["value"]):
+            raise HTTPException(401, "wrong password")
+        token = secrets.token_urlsafe(32)
+        db.x("INSERT INTO sessions(token_hash,created_at) VALUES(?,?)", (token_hash(token), now_iso()))
+        return {"token": token}
+
+    # ---------- channels ----------
+    @app.get("/api/channels", dependencies=[Depends(require_auth)])
+    def list_channels():
+        return [pub_channel(r) for r in db.q("SELECT * FROM channels ORDER BY sort,id")]
+
+    @app.post("/api/channels", dependencies=[Depends(require_auth)])
+    def create_channel(body: ChannelIn):
+        sort = (db.one("SELECT COALESCE(MAX(sort),-1)+1 s FROM channels")["s"])
+        cid = db.x("INSERT INTO channels(name,icon,default_tags,sort,created_at) VALUES(?,?,?,?,?)",
+                   (body.name, body.icon, json.dumps(body.default_tags), sort, now_iso()))
+        return pub_channel(db.one("SELECT * FROM channels WHERE id=?", (cid,)))
+
+    @app.patch("/api/channels/{cid}", dependencies=[Depends(require_auth)])
+    def patch_channel(cid: int, body: ChannelPatch):
+        r = db.one("SELECT * FROM channels WHERE id=?", (cid,))
+        if not r:
+            raise HTTPException(404, "channel not found")
+        fields = {}
+        if body.name is not None: fields["name"] = body.name
+        if body.icon is not None: fields["icon"] = body.icon
+        if body.default_tags is not None: fields["default_tags"] = json.dumps(body.default_tags)
+        if body.sort is not None: fields["sort"] = body.sort
+        if fields:
+            db.x(f"UPDATE channels SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
+                 (*fields.values(), cid))
+        return pub_channel(db.one("SELECT * FROM channels WHERE id=?", (cid,)))
+
+    @app.delete("/api/channels/{cid}", dependencies=[Depends(require_auth)])
+    def delete_channel(cid: int):
+        if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):
+            raise HTTPException(404, "channel not found")
+        db.x("DELETE FROM channels WHERE id=?", (cid,))
+        return {"ok": True}
+
+    # ---------- agents ----------
+    @app.get("/api/agents", dependencies=[Depends(require_auth)])
+    def list_agents():
+        return [pub_agent(db, r) for r in db.q("SELECT * FROM agents ORDER BY id")]
+
+    @app.post("/api/agents", dependencies=[Depends(require_auth)])
+    def create_agent(body: AgentIn):
+        if body.adapter not in ADAPTERS:
+            raise HTTPException(400, f"adapter must be one of {sorted(ADAPTERS)}")
+        aid = db.x("INSERT INTO agents(name,adapter,role,tags,enabled,health,concurrency,weight,config,created_at)"
+                   " VALUES(?,?,?,?,?,'unknown',?,?,?,?)",
+                   (body.name, body.adapter, body.role, json.dumps(body.tags), int(body.enabled),
+                    body.concurrency, body.weight, json.dumps(body.config), now_iso()))
+        a = pub_agent(db, db.one("SELECT * FROM agents WHERE id=?", (aid,)))
+        publish("agent.updated", a)
+        return a
+
+    @app.patch("/api/agents/{aid}", dependencies=[Depends(require_auth)])
+    def patch_agent(aid: int, body: AgentPatch):
+        r = db.one("SELECT * FROM agents WHERE id=?", (aid,))
+        if not r:
+            raise HTTPException(404, "agent not found")
+        if body.adapter is not None and body.adapter not in ADAPTERS:
+            raise HTTPException(400, f"adapter must be one of {sorted(ADAPTERS)}")
+        fields: dict[str, Any] = {}
+        for k in ("name", "adapter", "role", "concurrency", "weight", "health"):
+            v = getattr(body, k)
+            if v is not None:
+                fields[k] = v
+        if body.tags is not None: fields["tags"] = json.dumps(body.tags)
+        if body.enabled is not None: fields["enabled"] = int(body.enabled)
+        if body.config is not None:
+            merged = {**jload(r["config"], {}), **body.config}
+            fields["config"] = json.dumps(merged)
+        if fields:
+            db.x(f"UPDATE agents SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
+                 (*fields.values(), aid))
+        a = pub_agent(db, db.one("SELECT * FROM agents WHERE id=?", (aid,)))
+        publish("agent.updated", a)
+        return a
+
+    @app.delete("/api/agents/{aid}", dependencies=[Depends(require_auth)])
+    def delete_agent(aid: int):
+        if not db.one("SELECT id FROM agents WHERE id=?", (aid,)):
+            raise HTTPException(404, "agent not found")
+        db.x("DELETE FROM agents WHERE id=?", (aid,))
+        return {"ok": True}
+
+    @app.post("/api/agents/{aid}/token", dependencies=[Depends(require_auth)])
+    def agent_token(aid: int):
+        if not db.one("SELECT id FROM agents WHERE id=?", (aid,)):
+            raise HTTPException(404, "agent not found")
+        token = secrets.token_urlsafe(32)
+        db.x("UPDATE agents SET token_hash=? WHERE id=?", (token_hash(token), aid))
+        return {"token": token}
+
+    @app.post("/api/agents/{aid}/ping", dependencies=[Depends(require_auth)])
+    async def agent_ping(aid: int):
+        r = db.one("SELECT * FROM agents WHERE id=?", (aid,))
+        if not r:
+            raise HTTPException(404, "agent not found")
+        config = jload(r["config"], {})
+        adapter = r["adapter"]
+        ok, detail = False, ""
+        if adapter == "mock":
+            ok, detail = True, "mock 适配器正常"
+        else:
+            url_key = {"openai_compatible": "base_url", "muse_relay": "relay_url",
+                       "launcher_bridge": "bridge_url", "webhook_service": "webhook_url"}[adapter]
+            url = (config.get(url_key) or "").rstrip("/")
+            if not url:
+                detail = f"配置缺失：{url_key} 未配置"
+            else:
+                secret, err = secret_for(config)
+                if err:
+                    detail = err
+                else:
+                    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+                    probe = f"{url}/models" if adapter == "openai_compatible" else url
+                    try:
+                        async with httpx.AsyncClient(timeout=10) as client:
+                            resp = await client.get(probe, headers=headers)
+                        ok = resp.status_code < 500
+                        detail = f"HTTP {resp.status_code}"
+                    except Exception as e:  # noqa: BLE001
+                        detail = f"连接失败：{str(e)[:200]}"
+        db.x("UPDATE agents SET health=?, last_heartbeat=? WHERE id=?",
+             ("online" if ok else "offline", now_iso() if ok else r["last_heartbeat"], aid))
+        publish("agent.updated", pub_agent(db, db.one("SELECT * FROM agents WHERE id=?", (aid,))))
+        return {"ok": ok, "detail": detail}
+
+    # ---------- feed / messages ----------
+    @app.get("/api/channels/{cid}/feed", dependencies=[Depends(require_auth)])
+    def feed(cid: int, limit: int = 100):
+        if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):
+            raise HTTPException(404, "channel not found")
+        items = []
+        for r in db.q("SELECT * FROM messages WHERE channel_id=? ORDER BY id DESC LIMIT ?",
+                      (cid, limit)):
+            items.append({"kind": "message", **pub_message(r)})
+        for r in db.q("SELECT * FROM tasks WHERE channel_id=? ORDER BY id DESC LIMIT ?",
+                      (cid, limit)):
+            t = pub_task(db, r, detail=True)
+            items.append({"kind": "task", **t})
+        items.sort(key=lambda x: (x["created_at"], x["id"]))
+        return items[-limit:]
+
+    @app.post("/api/channels/{cid}/messages", dependencies=[Depends(require_auth)])
+    def post_message(cid: int, body: MessageIn):
+        if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):
+            raise HTTPException(404, "channel not found")
+        return add_message(cid, "leader", None, "总领导", body.body)
+
+    # ---------- tasks ----------
+    def needs_approval_check(body: TaskIn) -> bool:
+        if body.needs_approval:
+            return True
+        text = f"{body.title}\n{body.body}".lower()
+        return any(k.lower() in text for k in REDLINE_KEYWORDS)
+
+    @app.post("/api/tasks", dependencies=[Depends(require_auth)])
+    def create_task(body: TaskIn, bg: BackgroundTasks):
+        if not db.one("SELECT id FROM channels WHERE id=?", (body.channel_id,)):
+            raise HTTPException(404, "channel not found")
+        if body.assign_mode not in ("auto", "mention", "broadcast"):
+            raise HTTPException(400, "assign_mode must be auto|mention|broadcast")
+        if body.assign_mode == "mention" and not body.agent_id:
+            raise HTTPException(400, "mention 模式必须提供 agent_id")
+        approval = needs_approval_check(body)
+        tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
+                   "needs_approval,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (body.channel_id, body.title, body.body, json.dumps(body.tags), body.priority,
+                    body.assign_mode, "pending_approval" if approval else "queued",
+                    body.agent_id, int(approval), now_iso(), now_iso()))
+        add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
+        task = get_task(tid)
+        publish("task.created", pub_task(db, task))
+        if approval:
+            add_event(tid, "approval_requested", "命中红线/标记需审批")
+            add_message(body.channel_id, "system", None, "系统",
+                        f"⚠️ 任务「{body.title}」命中红线（发布/付款/删除/凭据/危险命令）或标记需审批，"
+                        "已进待审批，批准后才派发。")
+            publish("approval.requested", pub_task(db, task))
+            return pub_task(db, task)
+        return pub_task(db, dispatch(task, bg))
+
+    @app.get("/api/tasks", dependencies=[Depends(require_auth)])
+    def list_tasks(status: str = "", channel_id: Optional[int] = None):
+        sql, args = "SELECT * FROM tasks WHERE 1=1", []
+        if status:
+            sql += " AND status=?"; args.append(status)
+        if channel_id is not None:
+            sql += " AND channel_id=?"; args.append(channel_id)
+        sql += " ORDER BY id DESC LIMIT 500"
+        return [pub_task(db, r) for r in db.q(sql, tuple(args))]
+
+    @app.get("/api/tasks/{tid}", dependencies=[Depends(require_auth)])
+    def task_detail(tid: int):
+        return pub_task(db, get_task(tid), detail=True)
+
+    @app.post("/api/tasks/{tid}/approve", dependencies=[Depends(require_auth)])
+    def approve_task(tid: int, body: OpinionIn, bg: BackgroundTasks):
+        task = get_task(tid)
+        if task["status"] != "pending_approval":
+            raise HTTPException(409, "task is not pending approval")
+        add_event(tid, "approved", body.opinion or "总领导批准")
+        add_message(task["channel_id"], "leader", None, "总领导",
+                    f"✅ 批准任务「{task['title']}」{('：' + body.opinion) if body.opinion else ''}")
+        set_task(tid, status="queued")
+        return pub_task(db, dispatch(get_task(tid), bg))
+
+    @app.post("/api/tasks/{tid}/reject", dependencies=[Depends(require_auth)])
+    def reject_task(tid: int, body: OpinionIn):
+        task = get_task(tid)
+        if task["status"] != "pending_approval":
+            raise HTTPException(409, "task is not pending approval")
+        add_event(tid, "rejected", body.opinion)
+        r = set_task(tid, status="cancelled", error=f"审批驳回：{body.opinion}", finished_at=now_iso())
+        add_message(task["channel_id"], "leader", None, "总领导",
+                    f"🚫 驳回任务「{task['title']}」：{body.opinion}")
+        return pub_task(db, r)
+
+    @app.post("/api/tasks/{tid}/reroute", dependencies=[Depends(require_auth)])
+    def reroute_task(tid: int, body: RerouteIn, bg: BackgroundTasks):
+        task = get_task(tid)
+        if task["status"] in ("done", "cancelled", "pending_approval"):
+            raise HTTPException(409, f"cannot reroute task in status {task['status']}")
+        add_event(tid, "reroute", f"总领导改派{('给 agent ' + str(body.agent_id)) if body.agent_id else ''}")
+        set_task(tid, status="queued", result=None, error=None, finished_at=None)
+        return pub_task(db, dispatch(get_task(tid), bg, force_agent_id=body.agent_id))
+
+    @app.post("/api/tasks/{tid}/cancel", dependencies=[Depends(require_auth)])
+    def cancel_task(tid: int):
+        task = get_task(tid)
+        if task["status"] in ("done", "cancelled"):
+            raise HTTPException(409, f"cannot cancel task in status {task['status']}")
+        add_event(tid, "cancelled", "总领导取消")
+        r = set_task(tid, status="cancelled", finished_at=now_iso())
+        add_message(task["channel_id"], "system", None, "系统", f"任务「{task['title']}」已取消。")
+        return pub_task(db, r)
+
+    @app.post("/api/tasks/{tid}/review", dependencies=[Depends(require_auth)])
+    def review_task(tid: int, body: ReviewIn, bg: BackgroundTasks):
+        task = get_task(tid)
+        if task["status"] != "review":
+            raise HTTPException(409, "task is not in review")
+        if body.action == "accept":
+            add_event(tid, "review_accept", body.opinion)
+            r = set_task(tid, status="done", finished_at=now_iso())
+            add_message(task["channel_id"], "leader", None, "总领导",
+                        f"🎉 验收通过「{task['title']}」{('：' + body.opinion) if body.opinion else ''}")
+            return pub_task(db, r)
+        if body.action == "return":
+            add_event(tid, "review_return", body.opinion)
+            add_message(task["channel_id"], "leader", None, "总领导",
+                        f"↩️ 退回重做「{task['title']}」：{body.opinion}")
+            set_task(tid, status="queued", result=None, error=body.opinion)
+            return pub_task(db, dispatch(get_task(tid), bg))
+        raise HTTPException(400, "action must be accept|return")
+
+    # ---------- agent callbacks ----------
+    def agent_task(agent: dict, tid: int) -> dict:
+        task = get_task(tid)
+        if task["agent_id"] != agent["id"]:
+            raise HTTPException(403, "task is not assigned to this agent")
+        db.x("UPDATE agents SET health='online', last_heartbeat=? WHERE id=?", (now_iso(), agent["id"]))
+        return task
+
+    @app.post("/api/agent/tasks/{tid}/heartbeat")
+    def cb_heartbeat(tid: int, body: HeartbeatIn, agent: dict = Depends(require_agent)):
+        task = agent_task(agent, tid)
+        set_task(tid, last_heartbeat=now_iso())
+        if body.stage:
+            add_event(tid, "heartbeat", body.stage)
+        return {"ok": True, "status": task["status"]}
+
+    @app.post("/api/agent/tasks/{tid}/progress")
+    def cb_progress(tid: int, body: ProgressIn, agent: dict = Depends(require_agent)):
+        task = agent_task(agent, tid)
+        set_task(tid, status="running", last_heartbeat=now_iso())
+        add_event(tid, "progress", f"{body.stage} {body.log}".strip())
+        if body.stage:
+            add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                        f"「{task['title']}」进度：{body.stage}{(' — ' + body.log) if body.log else ''}")
+        return {"ok": True}
+
+    @app.post("/api/agent/tasks/{tid}/complete")
+    def cb_complete(tid: int, body: CompleteIn, agent: dict = Depends(require_agent)):
+        task = agent_task(agent, tid)
+        artifacts = [{"type": "url", "url": u} for u in body.artifact_urls]
+        set_task(tid, status="review", result=body.result, error=None,
+                 artifacts=json.dumps(artifacts), last_heartbeat=now_iso())
+        add_event(tid, "completed", "智能体回调完成，进入待验收")
+        add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                    f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
+        return {"ok": True, "status": "review"}
+
+    @app.post("/api/agent/tasks/{tid}/fail")
+    def cb_fail(tid: int, body: ReasonIn, agent: dict = Depends(require_agent)):
+        task = agent_task(agent, tid)
+        set_task(tid, status="failed", error=body.reason, finished_at=now_iso())
+        add_event(tid, "failed", body.reason)
+        add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                    f"「{task['title']}」失败：{body.reason}")
+        return {"ok": True, "status": "failed"}
+
+    @app.post("/api/agent/tasks/{tid}/blocked")
+    def cb_blocked(tid: int, body: ReasonIn, agent: dict = Depends(require_agent)):
+        task = agent_task(agent, tid)
+        set_task(tid, status="blocked", error=body.reason)
+        add_event(tid, "blocked", body.reason)
+        add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                    f"「{task['title']}」阻塞：{body.reason}")
+        return {"ok": True, "status": "blocked"}
+
+    # ---------- SSE ----------
+    @app.get("/api/events")
+    async def events(request: Request, token: str = ""):
+        # EventSource 无法带 Authorization 头，允许 ?token=（与 Bearer 二选一）
+        auth = request.headers.get("authorization", "")
+        candidate = auth[7:] if auth.startswith("Bearer ") else token
+        if not candidate or not db.one("SELECT token_hash FROM sessions WHERE token_hash=?",
+                                       (token_hash(candidate),)):
+            raise HTTPException(401, "unauthorized")
+        queue: asyncio.Queue = asyncio.Queue()
+        app.state.subscribers.add(queue)
+
+        async def gen():
+            try:
+                yield "event: connected\ndata: {}\n\n"
+                while True:
+                    try:
+                        event, data = await asyncio.wait_for(queue.get(), timeout=15)
+                        yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+            finally:
+                app.state.subscribers.discard(queue)
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    # ---------- system ----------
+    @app.get("/api/health")
+    def health():
+        online = db.one("SELECT COUNT(*) c FROM agents WHERE enabled=1 AND health='online'")["c"]
+        running = db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"]
+        return {"ok": True, "version": __version__, "agents_online": online, "tasks_running": running}
+
+    @app.get("/api/stats", dependencies=[Depends(require_auth)])
+    def stats():
+        today = datetime.now(timezone.utc).date().isoformat()
+        return {
+            "today_done": db.one("SELECT COUNT(*) c FROM tasks WHERE status='done' AND substr(finished_at,1,10)=?",
+                                 (today,))["c"],
+            "running": db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"],
+            "queued": db.one("SELECT COUNT(*) c FROM tasks WHERE status='queued'")["c"],
+            "pending_approval": db.one("SELECT COUNT(*) c FROM tasks WHERE status='pending_approval'")["c"],
+            "agents": [pub_agent(db, r) for r in db.q("SELECT * FROM agents ORDER BY id")],
+        }
+
+    # ---------- static SPA (optional) ----------
+    static_dir = Path(os.environ.get("STATIC_DIR", "/app/static"))
+    index = static_dir / "index.html"
+    if index.exists():
+        assets = static_dir / "assets"
+        if assets.exists():
+            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+        @app.get("/{path:path}")
+        def spa(path: str):
+            if path.startswith("api/"):
+                return JSONResponse({"detail": "not found"}, status_code=404)
+            candidate = static_dir / path
+            if path and candidate.is_file() and static_dir in candidate.resolve().parents:
+                return FileResponse(candidate)
+            return FileResponse(index)
+    else:
+        @app.get("/")
+        def root():
+            return {"ok": True, "name": "Magnet Legion Workbench", "version": __version__,
+                    "detail": "frontend static not bundled; API at /api"}
+
+    return app
+
+
+def _default_data_dir() -> str:
+    d = os.environ.get("DATA_DIR", "/data")
+    try:
+        Path(d).mkdir(parents=True, exist_ok=True)
+        return d
+    except OSError:
+        return os.environ.get("DATA_DIR", "./data")
+
+
+app = create_app(_default_data_dir())
