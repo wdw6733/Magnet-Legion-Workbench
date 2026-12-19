@@ -946,7 +946,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             db.x("DELETE FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE channel_id=?)", (cid,))
             db.x("DELETE FROM tasks WHERE channel_id=?", (cid,))
         db.x("DELETE FROM messages WHERE channel_id=?", (cid,))
-        bus.publish("feed.cleared", {"channel_id": cid})
+        publish("feed.cleared", {"channel_id": cid})
         return {"ok": True, "kept_running": len(running)}
 
     @app.get("/api/channels/{cid}/feed", dependencies=[Depends(require_auth)])
