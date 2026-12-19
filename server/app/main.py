@@ -560,6 +560,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if running >= max(1, agent["concurrency"]):
             return None
         tags = set(jload(agent["tags"], []))
+        # 媒体成员不抢普通任务：自动认领时须任务标签命中其媒体标签（@指定不受限）
+        if agent["adapter"] in ("openai_video", "openai_image"):
+            media = {"video", "image", "视频", "生图", "图片", "media-gen"}
+            if not (set(req) & media):
+                return None
         if req:
             hit = len(tags & set(req))
             if hit == 0:
