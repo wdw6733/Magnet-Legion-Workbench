@@ -91,6 +91,14 @@ CREATE TABLE IF NOT EXISTS task_events(
 """
 
 
+def norm_base(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    for suf in ("/chat/completions", "/images/generations", "/videos", "/models"):
+        if u.endswith(suf):
+            u = u[: -len(suf)].rstrip("/")
+    return u
+
+
 class DB:
     def __init__(self, data_dir: str):
         Path(data_dir).mkdir(parents=True, exist_ok=True)
@@ -558,7 +566,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 return
 
             if adapter == "openai_compatible":
-                base = (config.get("base_url") or "").rstrip("/")
+                base = norm_base(config.get("base_url") or "")
                 model = config.get("model") or ""
                 missing = [k for k, v in (("base_url", base), ("model", model)) if not v]
                 if missing:
@@ -575,7 +583,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 payload = {"model": model, "messages": [
                     {"role": "system", "content": agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。"},
                     {"role": "user", "content": f"# {task['title']}\n\n{task['body']}"}]}
-                async with httpx.AsyncClient(timeout=120) as client:
+                async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
                     resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
                 if resp.status_code >= 400:
                     raise RuntimeError(f"上游 HTTP {resp.status_code}：{resp.text[:300]}")
@@ -594,7 +602,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 return
 
             if adapter in ("openai_video", "openai_image"):
-                base = (config.get("base_url") or "").rstrip("/")
+                base = norm_base(config.get("base_url") or "")
                 if not base:
                     await block_task(get_task(task_id), f"{agent['name']} 配置缺失：base_url 未配置。")
                     return
@@ -613,7 +621,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 def abs_url(u: str) -> str:
                     return u if u.startswith("http") else origin + (u if u.startswith("/") else "/" + u)
 
-                async with httpx.AsyncClient(timeout=60) as client:
+                async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
                     if adapter == "openai_image":
                         payload = {"prompt": prompt, "size": config.get("size") or "1:1",
                                    "response_format": "url"}
@@ -852,7 +860,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/agents/models", dependencies=[Depends(require_auth)])
     async def agent_models(body: ModelsIn):
         """三段式配置：填地址+key 后自动拉取上游模型列表。"""
-        base = (body.base_url or "").strip().rstrip("/")
+        base = norm_base(body.base_url or "")
         if not base:
             raise HTTPException(400, "请先填 API 地址")
         key = (body.api_key or "").strip()
@@ -863,7 +871,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 key = key or ""
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
                 resp = await client.get(f"{base}/models", headers=headers)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f"连接上游失败：{str(e)[:200]}")
@@ -911,7 +919,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     headers = {"Authorization": f"Bearer {secret}"} if secret else {}
                     probe = f"{url}/models" if adapter in ("openai_compatible", "openai_video", "openai_image") else url
                     try:
-                        async with httpx.AsyncClient(timeout=10) as client:
+                        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
                             resp = await client.get(probe, headers=headers)
                         ok = resp.status_code < 500
                         detail = f"HTTP {resp.status_code}"
