@@ -423,3 +423,6 @@ a { color: var(--accent); }
 .check-add { display: flex; gap: 6px; margin-top: 6px; }
 .check-add input { flex: 1; min-width: 0; }
 .modal-hint { color: var(--muted); font-size: 13px; line-height: 1.6; }
+
+.fold-btn { background: none; border: none; color: inherit; font: inherit; cursor: pointer; padding: 0; text-align: left; }
+.fold-btn:hover { color: var(--accent); }

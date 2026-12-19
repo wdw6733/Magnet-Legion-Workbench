@@ -18,6 +18,14 @@ export default function App() {
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
   const [importOpen, setImportOpen] = useState(false);
+  const [fold, setFold] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem('legion-fold') || '{}'); } catch { return {}; }
+  });
+  const toggleFold = (k: string) => setFold((f) => {
+    const n = { ...f, [k]: !f[k] };
+    localStorage.setItem('legion-fold', JSON.stringify(n));
+    return n;
+  });
   const [stats, setStats] = useState<Stats | null>(null);
   const [channelId, setChannelId] = useState<number | null>(null);
   const [sseOn, setSseOn] = useState(false);
@@ -173,10 +181,10 @@ export default function App() {
             <button className="icon-btn" onClick={() => setSidebarOpen(false)}>✕</button>
           </div>
           <div className="side-section-title">
-            频道（{channels.length}）
+            <button className="fold-btn" onClick={() => toggleFold('channels')}>{fold.channels ? '▸' : '▾'} 频道（{channels.length}）</button>
             <button className="link-btn" onClick={() => setChannelMgrOpen(true)}>管理</button>
           </div>
-          <nav className="channel-list">
+          {!fold.channels && (<nav className="channel-list">
             {channels.map((c) => (
               <button
                 key={c.id}
@@ -194,13 +202,13 @@ export default function App() {
               </button>
             ))}
             {channels.length === 0 && <div className="empty-hint">暂无频道</div>}
-          </nav>
+          </nav>)}
 
           <div className="side-section-title">
-            军团成员（{agents.length}）
+            <button className="fold-btn" onClick={() => toggleFold('agents')}>{fold.agents ? '▸' : '▾'} 军团成员（{agents.length}）</button>
             <button className="link-btn" onClick={() => setAgentMgrOpen(true)}>管理</button>
           </div>
-          <div className="member-list">
+          {!fold.agents && (<div className="member-list">
             {agents.map((a) => {
               const dot = healthDot(a);
               return (
@@ -223,19 +231,19 @@ export default function App() {
               );
             })}
             {agents.length === 0 && <div className="empty-hint">还没有成员，点「智能体管理」接入。</div>}
-          </div>
+          </div>)}
 
           <div className="side-section-title">
-            📌 常态清单（{checklist.filter((c) => c.status !== 'done').length} 待办）
+            <button className="fold-btn" onClick={() => toggleFold('checklist')}>{fold.checklist ? '▸' : '▾'} 📌 常态清单（{checklist.filter((c) => c.status !== 'done').length} 待办）</button>
             <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
           </div>
-          <ChecklistPanel items={checklist} notify={notify} onChanged={() => void loadAll()}
+          {!fold.checklist && (<ChecklistPanel items={checklist} notify={notify} onChanged={() => void loadAll()}
             onDispatch={async (item) => {
               if (!channel) return notify('先选频道', true);
               await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title, assign_mode: 'auto' });
               await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
               notify('已下发为任务'); void loadAll();
-            }} />
+            }} />)}
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
