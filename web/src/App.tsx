@@ -14,6 +14,7 @@ export default function App() {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [feed, setFeed] = useState<FeedItem[]>([]);
+  const [statusFilter, setStatusFilter] = useState<string>('');
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [channelId, setChannelId] = useState<number | null>(null);
@@ -148,11 +149,11 @@ export default function App() {
           <span className={`conn-dot ${sseOn ? 'conn-on' : 'conn-off'}`} title={sseOn ? '实时连接正常' : '实时连接断开，轮询兜底中'} />
         </div>
         <div className="stats-bar">
-          <Stat label="今日完成" value={stats?.today_done ?? 0} cls="stat-done" />
-          <Stat label="运行中" value={stats?.running ?? 0} cls="stat-running" />
-          <Stat label="排队" value={stats?.queued ?? 0} cls="stat-queued" />
-          <Stat label="待审批" value={stats?.pending_approval ?? 0} cls="stat-approval" highlight={(stats?.pending_approval ?? 0) > 0} />
-          <Stat label="成员在线" value={`${onlineCount}/${agents.length}`} cls="stat-agents" />
+          <Stat label="今日完成" value={stats?.today_done ?? 0} cls="stat-done" active={statusFilter === 'done'} onClick={() => setStatusFilter(statusFilter === 'done' ? '' : 'done')} />
+          <Stat label="运行中" value={stats?.running ?? 0} cls="stat-running" active={statusFilter === 'running'} onClick={() => setStatusFilter(statusFilter === 'running' ? '' : 'running')} />
+          <Stat label="排队" value={stats?.queued ?? 0} cls="stat-queued" active={statusFilter === 'queued'} onClick={() => setStatusFilter(statusFilter === 'queued' ? '' : 'queued')} />
+          <Stat label="待审批" value={stats?.pending_approval ?? 0} cls="stat-approval" highlight={(stats?.pending_approval ?? 0) > 0} active={statusFilter === 'pending_approval'} onClick={() => setStatusFilter(statusFilter === 'pending_approval' ? '' : 'pending_approval')} />
+          <Stat label="成员在线" value={`${onlineCount}/${agents.length}`} cls="stat-agents" onClick={() => setAgentMgrOpen(true)} />
         </div>
         <div className="top-actions">
           <button className="btn btn-sm" onClick={() => setAgentMgrOpen(true)}>🤖 智能体管理</button>
@@ -243,7 +244,14 @@ export default function App() {
           </div>
 
           <div className="feed" ref={feedRef}>
-            {feed.map((item) =>
+            {statusFilter && (
+              <div className="filter-bar">只看「{{ done: '今日完成', running: '运行中', queued: '排队', pending_approval: '待审批' }[statusFilter] || statusFilter}」任务
+                <button className="link-btn" onClick={() => setStatusFilter('')}>清除筛选 ✕</button>
+              </div>
+            )}
+            {feed.filter((item) => !statusFilter || (item.kind === 'task' && (statusFilter === 'running'
+              ? ['claimed', 'running'].includes(item.status)
+              : item.status === statusFilter))).map((item) =>
               item.kind === 'message' ? (
                 <MessageRow key={`m-${item.id}`} item={item} />
               ) : (
@@ -294,12 +302,13 @@ export default function App() {
   );
 }
 
-function Stat({ label, value, cls, highlight }: { label: string; value: number | string; cls: string; highlight?: boolean }) {
+function Stat({ label, value, cls, highlight, active, onClick }: { label: string; value: number | string; cls: string; highlight?: boolean; active?: boolean; onClick?: () => void }) {
   return (
-    <div className={`stat ${cls} ${highlight ? 'stat-highlight' : ''}`}>
+    <button type="button" title="点击筛选对应任务，再点取消" onClick={onClick}
+      className={`stat ${cls} ${highlight ? 'stat-highlight' : ''} ${active ? 'stat-active' : ''}`}>
       <span className="stat-value">{value}</span>
       <span className="stat-label">{label}</span>
-    </div>
+    </button>
   );
 }
 
@@ -343,6 +352,7 @@ function Composer({ channel, agents, notify, onSent }: {
   const [assignMode, setAssignMode] = useState<'auto' | 'mention' | 'broadcast'>('auto');
   const [priority, setPriority] = useState('normal');
   const [needsApproval, setNeedsApproval] = useState(false);
+  const [autoAccept, setAutoAccept] = useState(false);
   const [selectedTags, setSelectedTags] = useState<string[]>(channel.default_tags || []);
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -418,6 +428,7 @@ function Composer({ channel, agents, notify, onSent }: {
           agent_id: effAgent?.id,
           needs_approval: needsApproval,
           attachments,
+          auto_accept: autoAccept,
         });
         if (assignMode === 'mention' && !mention) {
           notify('已发任务，但未选 @ 成员，后端可能按自动认领处理', true);
@@ -475,6 +486,10 @@ function Composer({ channel, agents, notify, onSent }: {
             <label className="approval-check" title="对外发布/付款/删数据等红线动作，批准后才派发">
               <input type="checkbox" checked={needsApproval} onChange={(e) => setNeedsApproval(e.target.checked)} />
               需审批
+            </label>
+            <label className="approval-check" title="完成后直接算完成，不用点验收通过">
+              <input type="checkbox" checked={autoAccept} onChange={(e) => setAutoAccept(e.target.checked)} />
+              免验收
             </label>
           </>
         )}

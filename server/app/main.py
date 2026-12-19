@@ -304,6 +304,7 @@ class TaskIn(BaseModel):
     priority: int = 1
     assign_mode: str = "auto"
     attachments: list[dict] = Field(default_factory=list)
+    auto_accept: bool = False
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -349,6 +350,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         cols = [r["name"] for r in db.q(f"PRAGMA table_info({tbl})")]
         if "attachments" not in cols:
             db.x(f"ALTER TABLE {tbl} ADD COLUMN attachments TEXT DEFAULT '[]'")
+    if "auto_accept" not in [r["name"] for r in db.q("PRAGMA table_info(tasks)")]:
+        db.x("ALTER TABLE tasks ADD COLUMN auto_accept INTEGER DEFAULT 0")
     seed(db)
 
     @asynccontextmanager
@@ -387,6 +390,15 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if not r:
             raise HTTPException(404, "task not found")
         return r
+
+    def finish_status(task_id: int) -> str:
+        t = get_task(task_id)
+        if t.get("auto_accept"):
+            return "done"
+        a = db.one("SELECT config FROM agents WHERE id=?", (t["agent_id"],)) if t.get("agent_id") else None
+        if a and jload(a["config"], {}).get("auto_accept"):
+            return "done"
+        return "review"
 
     def set_task(task_id: int, **fields: Any) -> dict:
         fields["updated_at"] = now_iso()
@@ -580,7 +592,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 await asyncio.sleep(1)
                 result = (f"【Mock 示例结果】任务「{task['title']}」已由 {agent['name']} 模拟完成。\n"
                           f"正文摘要：{(task['body'] or '')[:200]}")
-                set_task(task_id, status="review", result=result, error=None)
+                set_task(task_id, status=finish_status(task_id), result=result, error=None)
                 add_event(task_id, "completed", "mock 完成，进入待验收")
                 add_message(task["channel_id"], "agent", agent["id"], agent["name"],
                             f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
@@ -639,7 +651,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                         results.append((m, data["choices"][0]["message"]["content"]))
                 result = results[0][1] if len(results) == 1 else "\n\n".join(
                     f"【{m}】\n{c}" for m, c in results)
-                set_task(task_id, status="review", result=result, error=None)
+                set_task(task_id, status=finish_status(task_id), result=result, error=None)
                 add_event(task_id, "completed", "模型返回，进入待验收")
                 add_message(task["channel_id"], "agent", agent["id"], agent["name"],
                             f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
@@ -715,7 +727,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                                 raise RuntimeError(f"视频生成超时（{sz}，15 分钟未完成）")
                             artifacts.append({"name": f"生成视频 {sz}", "url": url})
                         result = "视频已生成：" + "；".join(a["url"] for a in artifacts)
-                set_task(task_id, status="review", result=result, error=None,
+                set_task(task_id, status=finish_status(task_id), result=result, error=None,
                          artifacts=json.dumps(artifacts))
                 add_event(task_id, "completed", "媒体生成完成，进入待验收")
                 add_message(task["channel_id"], "agent", agent["id"], agent["name"],
@@ -1066,10 +1078,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 body.agent_id = hit["id"]
         approval = needs_approval_check(body)
         tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
-                   "needs_approval,attachments,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "needs_approval,attachments,auto_accept,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (body.channel_id, body.title, body.body, json.dumps(body.tags), body.priority,
                     body.assign_mode, "pending_approval" if approval else "queued",
-                    body.agent_id, int(approval), json.dumps(body.attachments), now_iso(), now_iso()))
+                    body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), now_iso(), now_iso()))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
         task = get_task(tid)
         publish("task.created", pub_task(db, task))

@@ -239,6 +239,7 @@ export const api = {
     priority?: string;
     assign_mode: 'auto' | 'mention' | 'broadcast';
     attachments?: Attachment[];
+    auto_accept?: boolean;
     agent_id?: number;
     needs_approval?: boolean;
   }) => post<Task>('/tasks', body),

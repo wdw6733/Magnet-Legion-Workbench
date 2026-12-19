@@ -283,11 +283,12 @@ interface AgentForm {
   size: string;
   sizes: string[];
   insecureTls: boolean;
+  autoAccept: boolean;
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false,
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false, autoAccept: false,
 });
 
 export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
@@ -317,6 +318,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       size: String(a.config_public?.size || '16:9'),
       sizes: (a.config_public?.sizes as string[]) || [String(a.config_public?.size || '16:9')],
       insecureTls: !!a.config_public?.insecure_tls,
+      autoAccept: !!a.config_public?.auto_accept,
     });
     setModels([]);
   }
@@ -334,6 +336,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       if (form.adapter === 'openai_video') { config.duration = Number(form.duration) || 10; const szs = form.sizes.length ? form.sizes : ['16:9']; config.sizes = szs; config.size = szs[0]; }
       if (form.adapter === 'openai_image') { const szs2 = form.sizes.length ? form.sizes : ['1:1']; config.sizes = szs2; config.size = szs2[0]; }
       if (form.insecureTls) config.insecure_tls = true;
+      if (form.autoAccept) config.auto_accept = true;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
     } else {
       try {
