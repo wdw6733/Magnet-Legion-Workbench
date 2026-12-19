@@ -278,6 +278,11 @@ export default function App() {
             />
           )}
         </section>
+
+        <aside className="board">
+          <div className="board-head">📊 任务进度 <span className="board-live">● 实时</span></div>
+          <TaskBoard tasks={allTasks} channels={channels} onJump={(cid) => { setChannelId(cid); void loadFeed(cid); }} />
+        </aside>
       </div>
 
       {channelMgrOpen && (
@@ -298,6 +303,45 @@ export default function App() {
         />
       )}
       {toast && <div className={`toast ${toast.err ? 'toast-err' : ''}`}>{toast.msg}</div>}
+    </div>
+  );
+}
+
+
+const BOARD_GROUPS: { key: string; label: string; statuses: string[] }[] = [
+  { key: 'approval', label: '⏳ 待审批', statuses: ['pending_approval'] },
+  { key: 'running', label: '🔄 运行中', statuses: ['claimed', 'running'] },
+  { key: 'queued', label: '🕐 排队', statuses: ['queued'] },
+  { key: 'review', label: '👀 待验收', statuses: ['review'] },
+  { key: 'blocked', label: '⚠ 阻塞/失败', statuses: ['blocked', 'failed'] },
+  { key: 'done', label: '✅ 已完成', statuses: ['done'] },
+];
+
+function TaskBoard({ tasks, channels, onJump }: {
+  tasks: Task[]; channels: Channel[]; onJump: (cid: number) => void;
+}) {
+  const chName = (id: number) => channels.find((c) => c.id === id)?.name || '';
+  const sorted = [...tasks].sort((a, b) => b.id - a.id);
+  if (sorted.length === 0) return <div className="board-empty">暂无任务，下发后这里实时显示进度</div>;
+  return (
+    <div className="board-body">
+      {BOARD_GROUPS.map((g) => {
+        const items = sorted.filter((t) => g.statuses.includes(t.status)).slice(0, g.key === 'done' ? 8 : 30);
+        if (items.length === 0) return null;
+        return (
+          <div key={g.key} className="board-group">
+            <div className="board-group-title">{g.label} <span>{items.length}</span></div>
+            {items.map((t) => (
+              <button key={t.id} type="button" className="board-item" onClick={() => onJump(t.channel_id)} title="点击跳到所在频道">
+                <span className="board-item-title">#{t.id} {t.title}</span>
+                <span className="board-item-meta">
+                  {chName(t.channel_id)}{t.agent_name ? ` · ${t.agent_name}` : ''} · {fmtTime(t.created_at)}
+                </span>
+              </button>
+            ))}
+          </div>
+        );
+      })}
     </div>
   );
 }
