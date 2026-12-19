@@ -959,6 +959,18 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         add_message(task["channel_id"], "system", None, "系统", f"任务「{task['title']}」已取消。")
         return pub_task(db, r)
 
+    @app.delete("/api/tasks/{tid}", dependencies=[Depends(require_auth)])
+    def delete_task(tid: int):
+        task = get_task(tid)
+        if task["status"] in ("claimed", "running"):
+            raise HTTPException(409, "任务执行中，先取消再删除")
+        ids = [tid] + [r["id"] for r in db.q("SELECT id FROM tasks WHERE parent_id=?", (tid,))]
+        for i in ids:
+            db.x("DELETE FROM task_events WHERE task_id=?", (i,))
+            db.x("DELETE FROM tasks WHERE id=?", (i,))
+        publish("task.deleted", {"id": tid, "channel_id": task["channel_id"]})
+        return {"ok": True}
+
     @app.post("/api/tasks/{tid}/review", dependencies=[Depends(require_auth)])
     def review_task(tid: int, body: ReviewIn, bg: BackgroundTasks):
         task = get_task(tid)

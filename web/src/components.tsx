@@ -228,6 +228,13 @@ export function TaskCard({ task, agents, onChanged, notify }: TaskCardProps) {
             取消任务
           </button>
         )}
+        <button className="btn btn-ghost-danger" disabled={busy}
+          onClick={() => {
+            if (window.confirm(`删除任务 #${task.id}「${task.title}」？记录一并删掉，不可恢复。`))
+              void act(() => api.deleteTask(task.id), '任务已删除');
+          }}>
+          🗑 删除
+        </button>
       </div>
     </div>
   );

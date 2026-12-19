@@ -216,3 +216,13 @@ def test_typed_mention_assigns_named_agent(client, auth):
     assert r.status_code == 200, r.text
     t = r.json()
     assert t["assign_mode"] == "mention" and t["agent_id"] == mock["id"]
+
+
+def test_delete_task(client, auth):
+    cid = channel_id(client, auth, "总指挥")
+    r = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "待删任务", "body": "x", "tags": ["不存在的标签xyz"],
+        "assign_mode": "auto"})
+    tid = r.json()["id"]
+    assert client.delete(f"/api/tasks/{tid}", headers=auth).status_code == 200
+    assert client.get(f"/api/tasks/{tid}", headers=auth).status_code == 404

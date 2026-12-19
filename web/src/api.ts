@@ -227,6 +227,7 @@ export const api = {
   reroute: (id: number, agentId?: number) =>
     post<Task>(`/tasks/${id}/reroute`, agentId != null ? { agent_id: agentId } : {}),
   cancel: (id: number) => post<Task>(`/tasks/${id}/cancel`),
+  deleteTask: (id: number) => del<void>(`/tasks/${id}`),
   review: (id: number, action: 'accept' | 'return', opinion?: string) =>
     post<Task>(`/tasks/${id}/review`, { action, opinion }),
 };
