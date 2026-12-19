@@ -382,3 +382,5 @@ a { color: var(--accent); }
 .attach-chip button { color: var(--muted); }
 .btn-attach { cursor: pointer; font-size: 17px; padding: 8px 10px; }
 .attach-img { max-height: 260px; width: auto; }
+
+.size-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }

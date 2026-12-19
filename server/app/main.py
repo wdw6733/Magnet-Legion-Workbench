@@ -661,52 +661,55 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     return u if u.startswith("http") else origin + (u if u.startswith("/") else "/" + u)
 
                 async with httpx.AsyncClient(timeout=60, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
+                    sizes = config.get("sizes") or [config.get("size") or ("1:1" if adapter == "openai_image" else "16:9")]
                     if adapter == "openai_image":
-                        payload = {"prompt": prompt, "size": config.get("size") or "1:1",
-                                   "response_format": "url"}
-                        if config.get("model"):
-                            payload["model"] = config["model"]
-                        resp = await client.post(f"{base}/images/generations", json=payload, headers=headers)
-                        if resp.status_code >= 400:
-                            raise RuntimeError(f"生图上游 HTTP {resp.status_code}：{resp.text[:300]}")
-                        data = resp.json()
-                        item = (data.get("data") or [{}])[0]
-                        url = abs_url(item.get("url") or "")
-                        if not url:
-                            raise RuntimeError(f"生图上游没返回图片地址：{resp.text[:200]}")
-                        artifacts = [{"name": "生成图片", "url": url}]
-                        result = f"图片已生成：{url}"
+                        artifacts = []
+                        for sz in sizes:
+                            payload = {"prompt": prompt, "size": sz, "response_format": "url"}
+                            if config.get("model"):
+                                payload["model"] = config["model"]
+                            resp = await client.post(f"{base}/images/generations", json=payload, headers=headers)
+                            if resp.status_code >= 400:
+                                raise RuntimeError(f"生图上游 HTTP {resp.status_code}：{resp.text[:300]}")
+                            item = (resp.json().get("data") or [{}])[0]
+                            url = abs_url(item.get("url") or "")
+                            if not url:
+                                raise RuntimeError(f"生图上游没返回图片地址：{resp.text[:200]}")
+                            artifacts.append({"name": f"生成图片 {sz}", "url": url})
+                        result = "图片已生成：" + "；".join(a["url"] for a in artifacts)
                     else:
-                        payload = {"prompt": prompt,
-                                   "duration": int(config.get("duration") or 5),
-                                   "size": config.get("size") or "16:9"}
-                        resp = await client.post(f"{base}/videos", json=payload, headers=headers)
-                        if resp.status_code >= 400:
-                            raise RuntimeError(f"生视频上游 HTTP {resp.status_code}：{resp.text[:300]}")
-                        created = resp.json()
-                        vid = created.get("id") or created.get("task_id")
-                        if not vid:
-                            raise RuntimeError(f"生视频上游没返回任务 id：{resp.text[:200]}")
-                        add_event(task_id, "progress", f"视频任务已提交（{vid}），生成中…")
-                        url = ""
-                        for _ in range(180):  # 最多等约 15 分钟
-                            await asyncio.sleep(5)
-                            set_task(task_id, last_heartbeat=now_iso())
-                            r2 = await client.get(f"{base}/videos/{vid}", headers=headers)
-                            if r2.status_code >= 400:
-                                continue
-                            st = r2.json()
-                            status = str(st.get("status") or "").lower()
-                            if status in ("succeeded", "success", "completed", "done"):
-                                res = st.get("result") or {}
-                                url = abs_url(res.get("url") or st.get("url") or "")
-                                break
-                            if status in ("failed", "error", "cancelled"):
-                                raise RuntimeError(f"视频生成失败：{str(st)[:300]}")
-                        if not url:
-                            raise RuntimeError("视频生成超时（15 分钟未完成）")
-                        artifacts = [{"name": "生成视频", "url": url}]
-                        result = f"视频已生成：{url}"
+                        artifacts = []
+                        for sz in sizes:
+                            payload = {"prompt": prompt,
+                                       "duration": int(config.get("duration") or 5),
+                                       "size": sz}
+                            resp = await client.post(f"{base}/videos", json=payload, headers=headers)
+                            if resp.status_code >= 400:
+                                raise RuntimeError(f"生视频上游 HTTP {resp.status_code}：{resp.text[:300]}")
+                            created = resp.json()
+                            vid = created.get("id") or created.get("task_id")
+                            if not vid:
+                                raise RuntimeError(f"生视频上游没返回任务 id：{resp.text[:200]}")
+                            add_event(task_id, "progress", f"视频任务已提交（{sz}，{vid}），生成中…")
+                            url = ""
+                            for _ in range(180):  # 最多等约 15 分钟
+                                await asyncio.sleep(5)
+                                set_task(task_id, last_heartbeat=now_iso())
+                                r2 = await client.get(f"{base}/videos/{vid}", headers=headers)
+                                if r2.status_code >= 400:
+                                    continue
+                                st = r2.json()
+                                status = str(st.get("status") or "").lower()
+                                if status in ("succeeded", "success", "completed", "done"):
+                                    res = st.get("result") or {}
+                                    url = abs_url(res.get("url") or st.get("url") or "")
+                                    break
+                                if status in ("failed", "error", "cancelled"):
+                                    raise RuntimeError(f"视频生成失败（{sz}）：{str(st)[:300]}")
+                            if not url:
+                                raise RuntimeError(f"视频生成超时（{sz}，15 分钟未完成）")
+                            artifacts.append({"name": f"生成视频 {sz}", "url": url})
+                        result = "视频已生成：" + "；".join(a["url"] for a in artifacts)
                 set_task(task_id, status="review", result=result, error=None,
                          artifacts=json.dumps(artifacts))
                 add_event(task_id, "completed", "媒体生成完成，进入待验收")

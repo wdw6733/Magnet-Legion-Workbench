@@ -280,12 +280,13 @@ interface AgentForm {
   hasApiKey: boolean;
   duration: number;
   size: string;
+  sizes: string[];
   insecureTls: boolean;
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false, duration: 10, size: '16:9', insecureTls: false,
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false,
 });
 
 export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
@@ -312,6 +313,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       hasApiKey: !!a.has_api_key,
       duration: Number(a.config_public?.duration || 10),
       size: String(a.config_public?.size || '16:9'),
+      sizes: (a.config_public?.sizes as string[]) || [String(a.config_public?.size || '16:9')],
       insecureTls: !!a.config_public?.insecure_tls,
     });
     setModels([]);
@@ -326,8 +328,8 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       if (form.adapter === 'openai_compatible' && !form.model.trim()) return notify('请先获取并选择模型', true);
       config = { base_url: form.baseUrl.trim().replace(/\/$/, '') };
       if (form.model.trim()) config.model = form.model.trim();
-      if (form.adapter === 'openai_video') { config.duration = Number(form.duration) || 10; config.size = form.size; }
-      if (form.adapter === 'openai_image') { config.size = form.size; }
+      if (form.adapter === 'openai_video') { config.duration = Number(form.duration) || 10; const szs = form.sizes.length ? form.sizes : ['16:9']; config.sizes = szs; config.size = szs[0]; }
+      if (form.adapter === 'openai_image') { const szs2 = form.sizes.length ? form.sizes : ['1:1']; config.sizes = szs2; config.size = szs2[0]; }
       if (form.insecureTls) config.insecure_tls = true;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
     } else {
@@ -471,10 +473,16 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
                     {form.adapter === 'openai_video' && (
                       <label>时长（秒）<input type="number" min={1} max={60} value={form.duration} onChange={(e) => setForm({ ...form, duration: Number(e.target.value) })} /></label>
                     )}
-                    <label>比例
-                      <select value={form.size} onChange={(e) => setForm({ ...form, size: e.target.value })}>
-                        {(form.adapter === 'openai_video' ? ['16:9', '9:16', '1:1'] : ['1:1', '16:9', '9:16', '4:3', '3:4']).map((x) => <option key={x} value={x}>{x}</option>)}
-                      </select>
+                    <label>比例（可多选，每个比例各生成一份）
+                      <div className="size-chips">
+                        {(form.adapter === 'openai_video' ? ['16:9', '9:16', '1:1', '4:3', '3:4'] : ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']).map((x) => (
+                          <button type="button" key={x}
+                            className={`tag-toggle ${form.sizes.includes(x) ? 'tag-on' : ''}`}
+                            onClick={() => setForm({ ...form, sizes: form.sizes.includes(x) ? form.sizes.filter((y) => y !== x) : [...form.sizes, x] })}>
+                            {x}
+                          </button>
+                        ))}
+                      </div>
                     </label>
                   </div>
                 )}
