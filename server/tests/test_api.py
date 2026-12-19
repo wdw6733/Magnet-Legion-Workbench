@@ -226,3 +226,23 @@ def test_delete_task(client, auth):
     tid = r.json()["id"]
     assert client.delete(f"/api/tasks/{tid}", headers=auth).status_code == 200
     assert client.get(f"/api/tasks/{tid}", headers=auth).status_code == 404
+
+
+def test_import_markdown_with_context(client, auth):
+    text = "## 任务甲\n背景：第一行\n状态：进行中\n\n## 任务乙\n- 要点一\n"
+    r = client.post("/api/import", headers=auth,
+                    json={"text": text, "target": "checklist", "source": "测试"})
+    assert r.status_code == 200 and r.json()["created"] == 2
+    items = client.get("/api/checklist", headers=auth).json()
+    by_title = {i["title"]: i for i in items}
+    assert "背景：第一行" in by_title["任务甲"]["note"]
+    assert "要点一" in by_title["任务乙"]["note"]
+
+
+def test_relay_gate_and_sign(monkeypatch):
+    from app.main import relay_gate_hits, relay_sign_payload
+    assert relay_gate_hits("请删除本地数据文件") == ["delete-local-data"]
+    assert relay_gate_hits("写一篇调研报告") == []
+    monkeypatch.setenv("RELAY_SECRET_WORKER_2", "test-secret")
+    payload = relay_sign_payload("worker-2", "general", "标题", "正文")
+    assert payload["auth"]["v"] == 2 and len(payload["auth"]["code"]) == 64

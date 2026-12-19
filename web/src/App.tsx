@@ -248,7 +248,7 @@ export default function App() {
           {!fold.checklist && (<ChecklistPanel items={checklist} notify={notify} onChanged={() => void loadAll()}
             onDispatch={async (item) => {
               if (!channel) return notify('先选频道', true);
-              await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title, assign_mode: 'auto' });
+              await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''), assign_mode: 'auto' });
               await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
               notify('已下发为任务'); void loadAll();
             }} />)}
@@ -395,6 +395,7 @@ function ChecklistPanel({ items, notify, onChanged, onDispatch }: {
   onChanged: () => void; onDispatch: (i: ChecklistItem) => Promise<void>;
 }) {
   const [draft, setDraft] = useState('');
+  const [openNote, setOpenNote] = useState<number | null>(null);
   async function add() {
     if (!draft.trim()) return;
     try { await api.addChecklist(draft.trim()); setDraft(''); onChanged(); }
@@ -406,8 +407,11 @@ function ChecklistPanel({ items, notify, onChanged, onDispatch }: {
         <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''}`}>
           <input type="checkbox" checked={i.status === 'done'}
             onChange={async (e) => { await api.updateChecklist(i.id, { title: i.title, status: e.target.checked ? 'done' : 'todo' }); onChanged(); }} />
-          <span className="check-title" title={i.source ? `来源：${i.source}` : ''}>
-            {i.status === 'doing' ? '🔄 ' : ''}{i.title}
+          <span className="check-title" title={i.note || (i.source ? `来源：${i.source}` : '')}
+            onClick={() => i.note && setOpenNote(openNote === i.id ? null : i.id)}
+            style={i.note ? { cursor: 'pointer' } : undefined}>
+            {i.status === 'doing' ? '🔄 ' : ''}{i.title}{i.note ? (openNote === i.id ? ' ▾' : ' ▸') : ''}
+            {openNote === i.id && i.note && <span className="check-note">{i.note}</span>}
           </span>
           {i.status !== 'done' && <button className="link-btn" title="下发为任务" onClick={() => void onDispatch(i)}>下发</button>}
           <button className="link-btn check-del" title="删除"

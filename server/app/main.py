@@ -36,6 +36,72 @@ REDLINE_KEYWORDS = [
     "格式化磁盘", "删库",
 ]
 MAX_ATTEMPTS = 3
+# 中转站预授权六类 scope 与 route 池（通用示例顺序，部署方可按需调整）
+RELAY_SCOPES = {"media-gen", "workspace-files", "research", "general", "run-pack", "skills-sync"}
+RELAY_POOLS = {
+    "media-gen": ["worker-5", "worker-2", "worker-7", "worker-8", "worker-3", "worker-4"],
+    "workspace-files": ["worker-2", "worker-5", "worker-7", "worker-8", "worker-3", "worker-4"],
+    "research": ["worker-2", "worker-5", "worker-7", "worker-8", "worker-3", "worker-4"],
+    "general": ["worker-2", "worker-5", "worker-7", "worker-8", "worker-3", "worker-4"],
+    "run-pack": ["worker-2", "worker-5", "worker-7", "worker-8", "worker-3", "worker-4"],
+    "skills-sync": ["worker-2", "worker-5", "worker-7", "worker-8", "worker-3", "worker-4"],
+}
+# 红线门：命中不签名不派发（等效 gate.py 五类）
+import re as _re_mod
+RELAY_GATE_RULES = [
+    ("delete-local-data", [r"rm\s+-rf\s+[/~]", r"\bshred\b|\bmkfs\b|>\s*/dev/sd",
+        r"删除[^。；\n]{0,12}(本地|NAS|服务器)?[^。；\n]{0,4}(数据|文件|目录|数据库|备份)",
+        r"(清空|格式化)[^。；\n]{0,8}(磁盘|硬盘|目录|数据库)"]),
+    ("delete-vps-data", [r"\b(destroy|terminate|delete)\s+(the\s+)?(vps|server|instance|vm|droplet)\b",
+        r"(删除|销毁|释放)[^。；\n]{0,8}(VPS|服务器|实例|云主机)",
+        r"删除[^。；\n]{0,12}(VPS|甲骨文|Oracle)[^。；\n]{0,6}(数据|文件|目录)"]),
+    ("credential-plaintext", [r"明文[^。；\n]{0,12}(密码|密钥|令牌|token|cookie|凭证|secret)",
+        r"(密码|密钥|令牌|token|cookie|凭证|secret|password)[^。；\n]{0,12}(明文|写进|写入|存入|保存到|记录到|贴到|发到|打印|回显|输出到)",
+        r"(把|将)[^。；\n]{0,16}(密码|密钥|令牌|token|cookie|凭证)[^。；\n]{0,12}(写|存|贴|发|打印|输出)",
+        r"\b(echo|cat|print)\b[^\n|;&]{0,40}\b(password|secret|token|api[_-]?key)\b"]),
+    ("credential-exfil", [r"\b(curl|wget|scp|rsync|nc)\b[^\n|;&]{0,60}\b(password|secret|token|api[_-]?key|cookie|\.env)\b",
+        r"(凭证|密钥|令牌|token|cookie)[^。；\n]{0,12}(上传|外发|发送到外部|传送到)"]),
+    ("shell-dangerous", [r":\(\)\s*\{", r"dd\s+if=.*of=/dev/", r"chmod\s+-R\s+777\s+/", r"\bfork\s*bomb\b"]),
+]
+
+def relay_gate_hits(text: str) -> list:
+    hits = []
+    for rule_id, patterns in RELAY_GATE_RULES:
+        if any(_re_mod.search(pat, text, _re_mod.IGNORECASE) for pat in patterns):
+            hits.append(rule_id)
+    return hits
+
+def relay_secret(worker: str) -> str:
+    """工人签名密钥：环境变量 RELAY_SECRET_<WORKER> 或 /secrets/<worker>.secret。"""
+    env_name = "RELAY_SECRET_" + worker.upper().replace("-", "_")
+    if os.environ.get(env_name):
+        return os.environ[env_name].strip()
+    secrets_dir = os.environ.get("SECRETS_DIR", "/secrets")
+    f = Path(secrets_dir) / f"{worker}.secret"
+    if f.exists():
+        return f.read_text(encoding="utf-8").strip()
+    return ""
+
+def relay_leader_token(config: dict) -> str:
+    if os.environ.get("RELAY_LEADER_TOKEN"):
+        return os.environ["RELAY_LEADER_TOKEN"].strip()
+    f = Path(os.environ.get("SECRETS_DIR", "/secrets")) / "relay-leader-token"
+    if f.exists():
+        return f.read_text(encoding="utf-8").strip()
+    return ""
+
+def relay_sign_payload(worker: str, scope: str, title: str, ask: str) -> dict:
+    """v2 签名：canon = v2\nworker\nscope\ntitle\ndate(Asia/Shanghai)\nsha256(ask)。"""
+    import zoneinfo
+    secret = relay_secret(worker)
+    if not secret:
+        raise RuntimeError(f"缺 {worker} 签名密钥（环境变量或 secrets/{worker}.secret）")
+    date = datetime.now(zoneinfo.ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    body_hash = hashlib.sha256(ask.encode("utf-8")).hexdigest()
+    canon = f"v2\n{worker}\n{scope}\n{title}\n{date}\n{body_hash}"
+    code = hmac.new(secret.encode(), canon.encode(), hashlib.sha256).hexdigest()
+    return {"ask": ask, "auth": {"by": "owner-via-pmo", "v": 2, "scope": scope,
+                                  "date": date, "code": code}}
 
 
 def now_iso() -> str:
@@ -787,6 +853,123 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                             f"「{task['title']}」已生成，成果在任务卡里，请总领导验收。")
                 return
 
+            if adapter == "muse_relay":
+                relay_url = (config.get("relay_url") or "").rstrip("/")
+                scope = config.get("scope") or "general"
+                worker_cfg = (config.get("worker") or "route").strip()
+                if not relay_url:
+                    await block_task(get_task(task_id), f"{agent['name']} 配置缺失：relay_url 未配置。")
+                    return
+                if scope not in RELAY_SCOPES:
+                    await block_task(get_task(task_id),
+                                     f"scope {scope!r} 不在预授权六类 {sorted(RELAY_SCOPES)}，不派发。")
+                    return
+                ask = (task["body"] or task["title"] or "").strip()
+                skill_ctx = skill_text(db, task, agent)
+                if skill_ctx:
+                    ask += "\n" + skill_ctx
+                # 红线门：命中不签名不派发（工作台审批之外再兜一层）
+                hits = relay_gate_hits(ask)
+                if hits:
+                    await block_task(get_task(task_id),
+                                     f"红线门拦截（{', '.join(hits)}）：此类任务不签名派发，需总领导另行决定。")
+                    return
+                token = relay_leader_token(config)
+                if not token:
+                    await block_task(get_task(task_id),
+                                     "缺中转站 leader 令牌（环境变量 RELAY_LEADER_TOKEN 或 secrets/relay-leader-token）。")
+                    return
+                pool = list(RELAY_POOLS[scope])
+                if worker_cfg not in ("route", "pool", ""):
+                    pool = [worker_cfg] + [w for w in pool if w != worker_cfg]
+                ask += ("\n\n开工信号（必做）：真正开始执行前，先向中转站报开工："
+                        f"POST {relay_url}/tasks/<本单任务id>/progress，"
+                        "请求头 Authorization: Bearer <你的 worker 令牌>，"
+                        'body {"stage": "started"}；做到关键阶段可再报 stage 说明。没报开工视为未开始。\n'
+                        "交付：结果文本回单说明产物路径；文件交付走中转站 /upload 接口落 NAS，不上传公开链接。\n")
+                headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+                poll_s = int(os.environ.get("RELAY_POLL_SECONDS", "15"))
+                max_wait = int(os.environ.get("RELAY_MAX_WAIT_SECONDS", str(6 * 3600)))
+                pending_timeout = int(os.environ.get("RELAY_PENDING_TIMEOUT", "300"))
+                last_err = ""
+                async with httpx.AsyncClient(timeout=30) as client:
+                    for worker in pool:
+                        if get_task(task_id)["status"] in ("cancelled",):
+                            return
+                        try:
+                            payload = relay_sign_payload(worker, scope, task["title"], ask)
+                        except RuntimeError as e:
+                            last_err = str(e)
+                            add_event(task_id, "relay_skip", f"{worker}：{last_err}")
+                            continue
+                        resp = await client.post(f"{relay_url}/tasks", headers=headers, json={
+                            "type": "misc", "title": task["title"],
+                            "assign_to": worker, "payload": payload, "ttl_hours": 24})
+                        if resp.status_code >= 400:
+                            last_err = f"中转站建单 HTTP {resp.status_code}：{resp.text[:200]}"
+                            add_event(task_id, "relay_submit_failed", f"{worker}：{last_err}")
+                            continue
+                        relay_id = str(resp.json().get("id") or "")
+                        add_event(task_id, "relay_dispatched",
+                                  f"已签名派单中转站 {relay_id} → {worker}（scope={scope}）")
+                        set_task(task_id, status="running", last_heartbeat=now_iso(), error=None)
+                        waited = 0
+                        stage_seen = ""
+                        outcome = None
+                        while waited < max_wait:
+                            await asyncio.sleep(poll_s)
+                            waited += poll_s
+                            if get_task(task_id)["status"] in ("cancelled",):
+                                try:
+                                    await client.post(f"{relay_url}/tasks/{relay_id}/cancel",
+                                                      headers=headers, json={})
+                                except Exception:
+                                    pass
+                                return
+                            set_task(task_id, last_heartbeat=now_iso())
+                            try:
+                                r2 = await client.get(f"{relay_url}/tasks/{relay_id}", headers=headers)
+                                if r2.status_code >= 400:
+                                    continue
+                                info = r2.json()
+                            except Exception:
+                                continue
+                            st = str(info.get("status") or "")
+                            stage = str((info.get("progress") or {}).get("stage") or "") \
+                                if isinstance(info.get("progress"), dict) else ""
+                            if stage and stage != stage_seen:
+                                stage_seen = stage
+                                add_event(task_id, "relay_progress", f"{worker} 阶段：{stage}")
+                            if st == "pending" and waited >= pending_timeout and worker != pool[-1]:
+                                try:
+                                    await client.post(f"{relay_url}/tasks/{relay_id}/cancel",
+                                                      headers=headers, json={})
+                                except Exception:
+                                    pass
+                                outcome = ("bounce", f"{worker} 超 {pending_timeout}s 未认领，改派下一位")
+                                break
+                            if st == "done":
+                                outcome = ("done", str(info.get("result") or ""))
+                                break
+                            if st in ("failed", "needs_user", "expired", "cancelled"):
+                                outcome = ("bounce",
+                                           f"{worker} 回单 {st}：{str(info.get('result') or '')[:300]}")
+                                break
+                        if outcome is None:
+                            outcome = ("bounce", f"{worker} 等待超时（{max_wait}s）")
+                        if outcome[0] == "done":
+                            set_task(task_id, status=finish_status(task_id),
+                                     result=outcome[1] or "（工人回单为空）", error=None)
+                            add_event(task_id, "completed", f"中转站 {worker} 回单完成")
+                            add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                                        f"「{task['title']}」{worker} 已回单，成果在任务卡里，请总领导验收。")
+                            return
+                        last_err = outcome[1]
+                        add_event(task_id, "relay_bounce", last_err)
+                    await block_task(get_task(task_id),
+                                     f"中转站池子已试完仍未完成。最后情况：{last_err}")
+                    return
+
             # 入队式适配器：POST 到配置地址，成功后 running 等回调
             url_key = {"muse_relay": "relay_url", "launcher_bridge": "bridge_url",
                        "webhook_service": "webhook_url"}[adapter]
@@ -1381,22 +1564,39 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     @app.post("/api/import", dependencies=[Depends(require_auth)])
     def import_items(body: ImportIn, bg: BackgroundTasks):
-        """导入外部任务/回话：逐行解析（去掉列表符号/勾选框），进清单或直接建任务。"""
+        """导入外部任务/回话：支持 JSON 数组、逐行列表、以及
+        「## 标题 + 其下段落作 note」的 markdown（带上下文导入包）。"""
         import re as _re
-        lines = []
+        items: list[dict] = []  # {title, note}
         text = body.text.strip()
-        # JSON 数组尝试
         if text.startswith("["):
             try:
                 arr = json.loads(text)
                 for it in arr:
                     if isinstance(it, str):
-                        lines.append(it)
+                        items.append({"title": it, "note": ""})
                     elif isinstance(it, dict):
-                        lines.append(str(it.get("title") or it.get("name") or it.get("task") or ""))
+                        t = str(it.get("title") or it.get("name") or it.get("task") or "")
+                        if t:
+                            items.append({"title": t, "note": str(it.get("note") or it.get("context") or "")})
             except Exception:
                 pass
-        if not lines:
+        if not items and _re.search(r"^#{1,3}\s+\S", text, _re.M):
+            cur = None
+            for raw in text.splitlines():
+                m = _re.match(r"^#{1,3}\s+(.+?)\s*$", raw)
+                if m:
+                    if cur:
+                        items.append(cur)
+                    cur = {"title": m.group(1).strip()[:200], "note_lines": []}
+                elif cur is not None:
+                    cur["note_lines"].append(raw.rstrip())
+            if cur:
+                items.append(cur)
+            items = [{"title": i["title"],
+                      "note": "\n".join(i["note_lines"]).strip()[:8000]}
+                     for i in items if i["title"]]
+        if not items:
             for raw in text.splitlines():
                 line = raw.strip()
                 line = _re.sub(r"^[-*+>]\s*", "", line)
@@ -1404,8 +1604,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 line = _re.sub(r"^\d+[.)、]\s*", "", line)
                 line = line.strip("`# ")
                 if line and len(line) > 1:
-                    lines.append(line[:300])
-        if not lines:
+                    items.append({"title": line[:300], "note": ""})
+        if not items:
             raise HTTPException(400, "没解析出任何条目")
         created = 0
         if body.target == "tasks":
@@ -1415,18 +1615,19 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 cid = row["id"] if row else None
             if not cid:
                 raise HTTPException(400, "没有可用频道")
-            for line in lines[:100]:
+            for it in items[:100]:
+                task_body = it["title"] + (f"\n\n【上下文】\n{it['note']}" if it["note"] else "")
                 tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,"
                            "needs_approval,attachments,auto_accept,created_at,updated_at)"
                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (cid, line[:80], line, "[]", 1, "auto", "queued", 0, "[]", 0, now_iso(), now_iso()))
+                           (cid, it["title"][:80], task_body, "[]", 1, "auto", "queued", 0, "[]", 0, now_iso(), now_iso()))
                 add_event(tid, "created", f"由{body.source}导入")
                 publish("task.created", pub_task(db, get_task(tid)))
                 created += 1
         else:
-            for line in lines[:200]:
+            for it in items[:200]:
                 db.x("INSERT INTO checklist(title,note,status,source,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                     (line, "", "todo", body.source, now_iso(), now_iso()))
+                     (it["title"], it["note"], "todo", body.source, now_iso(), now_iso()))
                 created += 1
             publish("checklist.updated", {})
         return {"ok": True, "created": created}

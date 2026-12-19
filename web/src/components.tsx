@@ -285,11 +285,14 @@ interface AgentForm {
   insecureTls: boolean;
   autoAccept: boolean;
   skillIds: number[];
+  worker: string;
+  scope: string;
+  account: string;
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false, autoAccept: false, skillIds: [],
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false, autoAccept: false, skillIds: [], worker: '', scope: 'general', account: '',
 });
 
 export function AgentManager({ agents, skills, onClose, onChanged, notify }: AgentManagerProps & { skills: Skill[] }) {
@@ -321,6 +324,9 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
       insecureTls: !!a.config_public?.insecure_tls,
       autoAccept: !!a.config_public?.auto_accept,
       skillIds: (a.config_public?.skill_ids as number[]) || [],
+      worker: String(a.config_public?.worker || ''),
+      scope: String(a.config_public?.scope || 'general'),
+      account: String(a.config_public?.account || ''),
     });
     setModels([]);
   }
@@ -347,12 +353,29 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
       if (form.autoAccept) config.auto_accept = true;
       if (form.skillIds.length) config.skill_ids = form.skillIds;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
+    } else if (form.adapter === 'muse_relay') {
+      if (!form.baseUrl.trim()) return notify('请填中转站地址', true);
+      if (!form.worker.trim()) return notify('请填工人名称', true);
+      config = {
+        relay_url: form.baseUrl.trim().replace(/\/$/, ''),
+        worker: form.worker.trim(),
+        scope: form.scope || 'general',
+        secret_ref: 'RELAY_LEADER_TOKEN',
+      };
+      if (form.autoAccept) config.auto_accept = true;
+      if (form.skillIds.length) config.skill_ids = form.skillIds;
+    } else if (form.adapter === 'launcher_bridge') {
+      if (!form.baseUrl.trim()) return notify('请填拉取桥地址', true);
+      if (!form.account.trim()) return notify('请填账号名称', true);
+      config = {
+        bridge_url: form.baseUrl.trim().replace(/\/$/, ''),
+        account: form.account.trim(),
+        secret_ref: 'BRIDGE_TOKEN',
+      };
+      if (form.autoAccept) config.auto_accept = true;
+      if (form.skillIds.length) config.skill_ids = form.skillIds;
     } else {
-      try {
-        config = JSON.parse(form.config || '{}') as Record<string, unknown>;
-      } catch {
-        return notify('配置 JSON 格式不对，请检查', true);
-      }
+      config = {};
       if (form.autoAccept) config.auto_accept = true;
       if (form.skillIds.length) config.skill_ids = form.skillIds;
     }
@@ -541,11 +564,45 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                   </div>
                 </label>
               </>
+            ) : form.adapter === 'muse_relay' ? (
+              <>
+                <label>中转站地址
+                  <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://<服务器地址>:<端口>" spellCheck={false} />
+                </label>
+                <label>工人
+                  <select value={form.worker || 'route'} onChange={(e) => setForm({ ...form, worker: e.target.value })}>
+                    <option value="route">route（自动分配，退单自动改派）</option>
+                    {['worker-2', 'worker-3', 'worker-4', 'worker-5', 'worker-7', 'worker-8'].map((w) => (
+                      <option key={w} value={w}>{w}（优先，其余作后备）</option>
+                    ))}
+                  </select>
+                </label>
+                <label>任务类型（scope）
+                  <select value={form.scope} onChange={(e) => setForm({ ...form, scope: e.target.value })}>
+                    <option value="general">general（通用）</option>
+                    <option value="media-gen">media-gen（视频/图片生成）</option>
+                    <option value="research">research（调研）</option>
+                    <option value="workspace-files">workspace-files（文件处理）</option>
+                    <option value="run-pack">run-pack（运行任务包）</option>
+                    <option value="skills-sync">skills-sync（技能同步）</option>
+                  </select>
+                </label>
+                <p className="form-hint">签名密钥与派单令牌不填在这里：部署时放工作台容器 secrets 目录，派单自动签名、退单自动改派下一位工人。</p>
+              </>
+            ) : form.adapter === 'launcher_bridge' ? (
+              <>
+                <label>拉取桥地址
+                  <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://<服务器地址>:<端口>" spellCheck={false} />
+                </label>
+                <label>账号名称
+                  <input value={form.account} onChange={(e) => setForm({ ...form, account: e.target.value })} placeholder="如：account-1" spellCheck={false} />
+                </label>
+                <p className="form-hint">桥令牌不填在这里：部署时把 BRIDGE_TOKEN 配进工作台容器环境变量，工作台自动带上。</p>
+              </>
             ) : (
-              <label>配置 JSON（密钥只写 secret_ref 引用名，真实值放容器环境变量）
-                <textarea rows={6} spellCheck={false} value={form.config} onChange={(e) => setForm({ ...form, config: e.target.value })} />
-              </label>
+              <p className="form-hint">示例智能体无需配置，保存后启用即可联调群聊与认领流程。</p>
             )}
+            <label className="check-label"><input type="checkbox" checked={form.autoAccept} onChange={(e) => setForm({ ...form, autoAccept: e.target.checked })} /> 免验收（该成员任务完成直接算完成，不用点验收通过）</label>
             <div className="form-actions">
               <button className="btn" onClick={() => setForm(null)}>取消</button>
               <button className="btn btn-primary" disabled={busy} onClick={save}>{busy ? '保存中…' : '保存'}</button>

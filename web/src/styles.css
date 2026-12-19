@@ -426,3 +426,5 @@ a { color: var(--accent); }
 
 .fold-btn { background: none; border: none; color: inherit; font: inherit; cursor: pointer; padding: 0; text-align: left; }
 .fold-btn:hover { color: var(--accent); }
+
+.check-note { display: block; white-space: pre-wrap; color: var(--muted); font-size: 12px; line-height: 1.55; margin-top: 4px; background: rgba(255,255,255,0.03); border-radius: 7px; padding: 6px 8px; }
