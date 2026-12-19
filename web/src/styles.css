@@ -257,7 +257,7 @@ a { color: var(--accent); }
   display: flex; backdrop-filter: blur(2px);
 }
 .drawer {
-  margin-left: auto; width: min(560px, 100vw); height: 100%; overflow-y: auto;
+  margin-left: auto; width: min(880px, 100vw); height: 100%; overflow-y: auto;
   background: var(--bg-2); border-left: 1px solid var(--border); padding: 16px;
   animation: slide-in 0.2s ease;
 }
@@ -266,7 +266,7 @@ a { color: var(--accent); }
 .drawer-head > div { display: flex; gap: 8px; align-items: center; }
 .modal-mask { align-items: center; justify-content: center; padding: 18px; }
 .modal { width: min(460px, 100%); background: var(--bg-2); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }
-.modal-wide { width: min(640px, 100%); }
+.modal-wide { width: min(880px, 100%); }
 .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 15.5px; }
 .modal-body { padding: 18px; }
 .modal-note { color: var(--muted); line-height: 1.65; margin: 10px 0; }
@@ -341,3 +341,15 @@ a { color: var(--accent); }
   .composer { padding-left: 11px; padding-right: 11px; }
   .btn-send { padding: 12px 16px; }
 }
+
+/* ---------- 频道管理：横排网格 ---------- */
+.channel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin: 12px 0; }
+.channel-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 13px; display: flex; flex-direction: column; gap: 8px; }
+.channel-card-main { display: flex; gap: 10px; align-items: flex-start; min-width: 0; }
+.channel-card-icon { font-size: 20px; line-height: 1.3; }
+.channel-card-actions { display: flex; gap: 7px; margin-top: auto; }
+@media (max-width: 560px) { .channel-grid { grid-template-columns: 1fr 1fr; } }
+
+.agent-admin-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.agent-admin { margin-bottom: 0; }
+@media (max-width: 560px) { .agent-admin-list { grid-template-columns: 1fr; } }

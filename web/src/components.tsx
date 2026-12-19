@@ -415,7 +415,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
                     {pingResult[a.id] && <div className="ping-result">{pingResult[a.id]}</div>}
                   </div>
                 </div>
-                <div className="agent-admin-actions">
+                <div className="channel-card-actions">
                   <button className="btn btn-sm" onClick={() => ping(a)}>Ping</button>
                   <button className="btn btn-sm" onClick={() => genToken(a)}>生成Token</button>
                   <button className="btn btn-sm" onClick={() => startEdit(a)}>编辑</button>
@@ -494,13 +494,13 @@ export function ChannelManager({ channels, onClose, onChanged, notify }: Channel
   }
 
   return (
-    <Modal title="频道管理" onClose={onClose}>
+    <Modal title="频道管理" onClose={onClose} wide>
       <p className="modal-note">频道完全自定义：名称、图标、默认能力标签都由你定。频道默认标签会在该频道发任务时自动带上，帮智能体按能力认领。</p>
-      <div className="agent-admin-list">
+      <div className="channel-grid">
         {channels.map((c) => (
-          <div key={c.id} className="agent-admin">
-            <div className="agent-admin-main">
-              <span className="channel-icon">{c.icon || '💬'}</span>
+          <div key={c.id} className="channel-card">
+            <div className="channel-card-main">
+              <span className="channel-card-icon">{c.icon || '💬'}</span>
               <div>
                 <div className="member-name">{c.name}</div>
                 <div className="tag-row">
@@ -509,7 +509,7 @@ export function ChannelManager({ channels, onClose, onChanged, notify }: Channel
                 </div>
               </div>
             </div>
-            <div className="agent-admin-actions">
+            <div className="channel-card-actions">
               <button className="btn btn-sm" onClick={() => setForm({ id: c.id, name: c.name, icon: c.icon || '', tags: (c.default_tags || []).join(', ') })}>编辑</button>
               <button className="btn btn-sm btn-ghost-danger" onClick={() => void remove(c)}>删除</button>
             </div>
