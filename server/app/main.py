@@ -910,7 +910,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 key = key or ""
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True, verify=tls_verify(base)) as client:
                 resp = await client.get(f"{base}/models", headers=headers)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f"连接上游失败：{str(e)[:200]}")
