@@ -17,6 +17,7 @@ export interface Channel {
   icon?: string;
   default_tags?: string[];
   sort?: number;
+  skill_ids?: number[];
 }
 
 export interface Agent {
@@ -61,6 +62,10 @@ export interface Artifact {
   name?: string;
   url?: string;
   path?: string;
+}
+
+export interface Skill {
+  id: number; name: string; description?: string; content?: string;
 }
 
 export interface ChecklistItem {
@@ -213,6 +218,11 @@ export const api = {
 
   feed: (channelId: number, limit = 100) =>
     request<FeedItem[]>(`/channels/${channelId}/feed?limit=${limit}`),
+  skills: () => request<Skill[]>('/skills'),
+  createSkill: (body: Partial<Skill>) => post<Skill>('/skills', body),
+  updateSkill: (id: number, body: Partial<Skill>) =>
+    request<Skill>(`/skills/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteSkill: (id: number) => request(`/skills/${id}`, { method: 'DELETE' }),
   checklist: () => request<ChecklistItem[]>('/checklist'),
   addChecklist: (title: string) => post<ChecklistItem>('/checklist', { title }),
   updateChecklist: (id: number, body: Partial<ChecklistItem>) =>

@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS tasks(
   attempts INTEGER DEFAULT 0, attempted TEXT DEFAULT '[]',
   artifacts TEXT DEFAULT '[]', created_at TEXT, updated_at TEXT,
   claimed_at TEXT, last_heartbeat TEXT, finished_at TEXT);
+CREATE TABLE IF NOT EXISTS skills(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT DEFAULT '',
+  content TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS checklist(
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, note TEXT DEFAULT '',
   status TEXT DEFAULT 'todo', source TEXT DEFAULT '', sort INTEGER DEFAULT 0,
@@ -201,7 +204,8 @@ def seed(db: DB) -> None:
 # ---------------------------------------------------------------- serializers
 def pub_channel(r: dict) -> dict:
     return {"id": r["id"], "name": r["name"], "icon": r["icon"],
-            "default_tags": jload(r["default_tags"], []), "sort": r["sort"]}
+            "default_tags": jload(r["default_tags"], []), "sort": r["sort"],
+            "skill_ids": jload(r.get("skill_ids"), [])}
 
 
 def pub_config(config: dict) -> dict:
@@ -227,6 +231,27 @@ def pub_agent(db: DB, r: dict) -> dict:
             "has_api_key": bool(jload(r["config"], {}).get("api_key")),
             "config_public": pub_config(jload(r["config"], {}))}
 
+
+def skill_text(db: "DB", task: dict, agent: dict) -> str:
+    """成员挂载 + 频道挂载 + 任务临时勾选的技能正文，拼进系统提示。"""
+    ids: list[int] = []
+    cfg = agent.get("config") or {}
+    if isinstance(cfg, str):
+        cfg = jload(cfg, {})
+    ids += [int(i) for i in (cfg.get("skill_ids") or [])]
+    ch = db.one("SELECT skill_ids FROM channels WHERE id=?", (task["channel_id"],))
+    if ch:
+        ids += [int(i) for i in jload(ch.get("skill_ids"), [])]
+    ids += [int(i) for i in jload(task.get("skill_ids"), [])]
+    seen, parts = set(), []
+    for sid in ids:
+        if sid in seen:
+            continue
+        seen.add(sid)
+        r = db.one("SELECT name,content FROM skills WHERE id=?", (sid,))
+        if r and (r["content"] or "").strip():
+            parts.append(f"\n\n【技能：{r['name']}】\n{r['content'].strip()}")
+    return "".join(parts)
 
 def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     agent_name = None
@@ -264,12 +289,14 @@ class ChannelIn(BaseModel):
     name: str
     icon: str = ""
     default_tags: list[str] = Field(default_factory=list)
+    skill_ids: list[int] = []
 
 class ChannelPatch(BaseModel):
     name: Optional[str] = None
     icon: Optional[str] = None
     default_tags: Optional[list[str]] = None
     sort: Optional[int] = None
+    skill_ids: Optional[list[int]] = None
 
 class AgentIn(BaseModel):
     name: str
@@ -297,6 +324,11 @@ class ModelsIn(BaseModel):
     api_key: str = ""
     agent_id: Optional[int] = None
 
+class SkillIn(BaseModel):
+    name: str
+    description: str = ""
+    content: str = ""
+
 class ChecklistIn(BaseModel):
     title: str
     note: str = ""
@@ -322,6 +354,7 @@ class TaskIn(BaseModel):
     assign_mode: str = "auto"
     attachments: list[dict] = Field(default_factory=list)
     auto_accept: bool = False
+    skill_ids: list[int] = []
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -369,6 +402,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             db.x(f"ALTER TABLE {tbl} ADD COLUMN attachments TEXT DEFAULT '[]'")
     if "auto_accept" not in [r["name"] for r in db.q("PRAGMA table_info(tasks)")]:
         db.x("ALTER TABLE tasks ADD COLUMN auto_accept INTEGER DEFAULT 0")
+    for tbl in ("channels", "tasks"):
+        if "skill_ids" not in [r["name"] for r in db.q(f"PRAGMA table_info({tbl})")]:
+            db.x(f"ALTER TABLE {tbl} ADD COLUMN skill_ids TEXT DEFAULT '[]'")
     seed(db)
 
     @asynccontextmanager
@@ -653,7 +689,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 async with httpx.AsyncClient(timeout=300, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
                     for m in model_list:
                         payload = {"model": m, "messages": [
-                            {"role": "system", "content": agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。"},
+                            {"role": "system", "content": (agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。") + skill_text(db, task, agent)},
                             {"role": "user", "content": user_content}]}
                         resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
                         if resp.status_code >= 400:
@@ -851,8 +887,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/channels", dependencies=[Depends(require_auth)])
     def create_channel(body: ChannelIn):
         sort = (db.one("SELECT COALESCE(MAX(sort),-1)+1 s FROM channels")["s"])
-        cid = db.x("INSERT INTO channels(name,icon,default_tags,sort,created_at) VALUES(?,?,?,?,?)",
-                   (body.name, body.icon, json.dumps(body.default_tags), sort, now_iso()))
+        cid = db.x("INSERT INTO channels(name,icon,default_tags,sort,skill_ids,created_at) VALUES(?,?,?,?,?,?)",
+                   (body.name, body.icon, json.dumps(body.default_tags), sort, json.dumps(body.skill_ids), now_iso()))
         return pub_channel(db.one("SELECT * FROM channels WHERE id=?", (cid,)))
 
     @app.patch("/api/channels/{cid}", dependencies=[Depends(require_auth)])
@@ -865,6 +901,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if body.icon is not None: fields["icon"] = body.icon
         if body.default_tags is not None: fields["default_tags"] = json.dumps(body.default_tags)
         if body.sort is not None: fields["sort"] = body.sort
+        if body.skill_ids is not None: fields["skill_ids"] = json.dumps(body.skill_ids)
         if fields:
             db.x(f"UPDATE channels SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
                  (*fields.values(), cid))
@@ -1095,10 +1132,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 body.agent_id = hit["id"]
         approval = needs_approval_check(body)
         tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
-                   "needs_approval,attachments,auto_accept,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "needs_approval,attachments,auto_accept,skill_ids,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (body.channel_id, body.title, body.body, json.dumps(body.tags), body.priority,
                     body.assign_mode, "pending_approval" if approval else "queued",
-                    body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), now_iso(), now_iso()))
+                    body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), json.dumps(body.skill_ids), now_iso(), now_iso()))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
         task = get_task(tid)
         publish("task.created", pub_task(db, task))
@@ -1286,6 +1323,32 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         online = db.one("SELECT COUNT(*) c FROM agents WHERE enabled=1 AND health='online'")["c"]
         running = db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"]
         return {"ok": True, "version": __version__, "agents_online": online, "tasks_running": running}
+
+    # ---------- 技能库 ----------
+    @app.get("/api/skills", dependencies=[Depends(require_auth)])
+    def list_skills():
+        return db.q("SELECT * FROM skills ORDER BY id")
+
+    @app.post("/api/skills", dependencies=[Depends(require_auth)])
+    def create_skill(body: SkillIn):
+        if not body.name.strip():
+            raise HTTPException(400, "技能名不能为空")
+        sid = db.x("INSERT INTO skills(name,description,content,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   (body.name.strip(), body.description, body.content, now_iso(), now_iso()))
+        return db.one("SELECT * FROM skills WHERE id=?", (sid,))
+
+    @app.patch("/api/skills/{sid}", dependencies=[Depends(require_auth)])
+    def update_skill(sid: int, body: SkillIn):
+        if not db.one("SELECT id FROM skills WHERE id=?", (sid,)):
+            raise HTTPException(404, "技能不存在")
+        db.x("UPDATE skills SET name=?,description=?,content=?,updated_at=? WHERE id=?",
+             (body.name, body.description, body.content, now_iso(), sid))
+        return db.one("SELECT * FROM skills WHERE id=?", (sid,))
+
+    @app.delete("/api/skills/{sid}", dependencies=[Depends(require_auth)])
+    def delete_skill(sid: int):
+        db.x("DELETE FROM skills WHERE id=?", (sid,))
+        return {"ok": True}
 
     # ---------- 常态化任务清单 ----------
     @app.get("/api/checklist", dependencies=[Depends(require_auth)])

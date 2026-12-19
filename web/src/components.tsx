@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, fileUrl, type Adapter, type Agent, type Attachment, type Channel, type Task, type TaskStatus } from './api';
+import { api, fileUrl, type Adapter, type Agent, type Skill, type Attachment, type Channel, type Task, type TaskStatus } from './api';
 
 export const ADAPTER_LABEL: Record<Adapter, string> = {
   openai_compatible: 'OpenAI兼容 API（对话）',
@@ -284,14 +284,15 @@ interface AgentForm {
   sizes: string[];
   insecureTls: boolean;
   autoAccept: boolean;
+  skillIds: number[];
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false, autoAccept: false,
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false, autoAccept: false, skillIds: [],
 });
 
-export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
+export function AgentManager({ agents, skills, onClose, onChanged, notify }: AgentManagerProps & { skills: Skill[] }) {
   const [form, setForm] = useState<AgentForm | null>(null);
   const [busy, setBusy] = useState(false);
   const [tokenShown, setTokenShown] = useState<{ agent: string; token: string } | null>(null);
@@ -319,6 +320,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       sizes: (a.config_public?.sizes as string[]) || [String(a.config_public?.size || '16:9')],
       insecureTls: !!a.config_public?.insecure_tls,
       autoAccept: !!a.config_public?.auto_accept,
+      skillIds: (a.config_public?.skill_ids as number[]) || [],
     });
     setModels([]);
   }
@@ -337,11 +339,13 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       if (form.adapter === 'openai_image') { const szs2 = form.sizes.length ? form.sizes : ['1:1']; config.sizes = szs2; config.size = szs2[0]; }
       if (form.insecureTls) config.insecure_tls = true;
       if (form.autoAccept) config.auto_accept = true;
+      if (form.skillIds.length) config.skill_ids = form.skillIds;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
     } else if (form.adapter === 'webhook_service') {
       if (!form.baseUrl.trim()) return notify('请填 Webhook 地址', true);
       config = { webhook_url: form.baseUrl.trim() };
       if (form.autoAccept) config.auto_accept = true;
+      if (form.skillIds.length) config.skill_ids = form.skillIds;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
     } else {
       try {
@@ -350,6 +354,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
         return notify('配置 JSON 格式不对，请检查', true);
       }
       if (form.autoAccept) config.auto_accept = true;
+      if (form.skillIds.length) config.skill_ids = form.skillIds;
     }
     const payload = {
       name: form.name.trim(),
@@ -467,6 +472,8 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
             </label>
             <label>角色说明<input value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} placeholder="如：视频创作与长任务，画面质量优先" /></label>
             <label>能力标签（逗号分隔）<input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="video, 长任务, 文件" /></label>
+            <label>挂载技能（该成员任务自动注入）</label>
+            <SkillPicker skills={skills} value={form.skillIds} onChange={(v) => setForm({ ...form, skillIds: v })} />
             <div className="form-row">
               <label>并发上限<input type="number" min={1} value={form.concurrency} onChange={(e) => setForm({ ...form, concurrency: Number(e.target.value) })} /></label>
               <label>路由权重<input type="number" step="0.1" min={0} value={form.weight} onChange={(e) => setForm({ ...form, weight: Number(e.target.value) })} /></label>
@@ -609,8 +616,8 @@ interface ChannelManagerProps {
   notify: (msg: string, isErr?: boolean) => void;
 }
 
-export function ChannelManager({ channels, onClose, onChanged, notify }: ChannelManagerProps) {
-  const [form, setForm] = useState<{ id?: number; name: string; icon: string; tags: string } | null>(null);
+export function ChannelManager({ channels, skills, onClose, onChanged, notify }: ChannelManagerProps & { skills: Skill[] }) {
+  const [form, setForm] = useState<{ id?: number; name: string; icon: string; tags: string; skillIds: number[] } | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function save() {
@@ -620,6 +627,7 @@ export function ChannelManager({ channels, onClose, onChanged, notify }: Channel
       name: form.name.trim(),
       icon: form.icon.trim() || '💬',
       default_tags: form.tags.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean),
+      skill_ids: form.skillIds,
     };
     setBusy(true);
     try {
@@ -663,7 +671,7 @@ export function ChannelManager({ channels, onClose, onChanged, notify }: Channel
               </div>
             </div>
             <div className="channel-card-actions">
-              <button className="btn btn-sm" onClick={() => setForm({ id: c.id, name: c.name, icon: c.icon || '', tags: (c.default_tags || []).join(', ') })}>编辑</button>
+              <button className="btn btn-sm" onClick={() => setForm({ id: c.id, name: c.name, icon: c.icon || '', tags: (c.default_tags || []).join(', '), skillIds: c.skill_ids || [] })}>编辑</button>
               <button className="btn btn-sm btn-ghost-danger" onClick={() => void remove(c)}>删除</button>
             </div>
           </div>
@@ -676,13 +684,15 @@ export function ChannelManager({ channels, onClose, onChanged, notify }: Channel
             <label>频道名称<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="比如：视频创作" /></label>
           </div>
           <label>默认能力标签（逗号分隔，可空）<input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="video, writing" /></label>
+          <label>频道挂载技能（本频道任务自动注入）</label>
+          <SkillPicker skills={skills} value={form.skillIds} onChange={(v) => setForm({ ...form, skillIds: v })} />
           <div className="form-actions">
             <button className="btn btn-primary" disabled={busy} onClick={() => void save()}>{form.id != null ? '保存修改' : '创建频道'}</button>
             <button className="btn" onClick={() => setForm(null)}>取消</button>
           </div>
         </div>
       ) : (
-        <button className="btn btn-primary" onClick={() => setForm({ name: '', icon: '💬', tags: '' })}>＋ 新建频道</button>
+        <button className="btn btn-primary" onClick={() => setForm({ name: '', icon: '💬', tags: '', skillIds: [] })}>＋ 新建频道</button>
       )}
     </Modal>
   );
@@ -701,5 +711,100 @@ export function AttachmentList({ items }: { items?: Attachment[] }) {
         return <a key={i} href={url} target="_blank" rel="noreferrer">📎 {a.name}</a>;
       })}
     </div>
+  );
+}
+
+/* ---------- 技能库 ---------- */
+export function SkillPicker({ skills, value, onChange }: {
+  skills: Skill[]; value: number[]; onChange: (v: number[]) => void;
+}) {
+  if (skills.length === 0) return <div className="empty-hint">技能库为空，先在左侧栏「技能库」添加</div>;
+  return (
+    <div className="size-chips">
+      {skills.map((sk) => (
+        <button key={sk.id} type="button" title={sk.description || ''}
+          className={`size-chip ${value.includes(sk.id) ? 'size-chip-on' : ''}`}
+          onClick={() => onChange(value.includes(sk.id) ? value.filter((i) => i !== sk.id) : [...value, sk.id])}>
+          🧩 {sk.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function SkillManager({ skills, onClose, onChanged, notify }: {
+  skills: Skill[]; onClose: () => void; onChanged: () => void;
+  notify: (m: string, e?: boolean) => void;
+}) {
+  const [editing, setEditing] = useState<Skill | null>(null);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [content, setContent] = useState('');
+  const [busy, setBusy] = useState(false);
+  function start(sk?: Skill) {
+    setEditing(sk || { id: 0, name: '' });
+    setName(sk?.name || ''); setDescription(sk?.description || ''); setContent(sk?.content || '');
+  }
+  async function save() {
+    if (!name.trim()) return notify('技能名不能为空', true);
+    setBusy(true);
+    try {
+      if (editing && editing.id) await api.updateSkill(editing.id, { name, description, content });
+      else await api.createSkill({ name, description, content });
+      notify('技能已保存'); setEditing(null); onChanged();
+    } catch (e) { notify(e instanceof Error ? e.message : '保存失败', true); }
+    finally { setBusy(false); }
+  }
+  return (
+    <Modal title="🧩 技能库" onClose={onClose} wide>
+      <p className="modal-hint">技能 = 一段指令正文。挂到成员或频道后，发任务时自动拼进模型提示词；也可从 SKILL.md 文件导入。</p>
+      {!editing && (
+        <>
+          <div className="channel-grid">
+            {skills.map((sk) => (
+              <div key={sk.id} className="channel-card">
+                <div className="member-name">🧩 {sk.name}</div>
+                <div className="member-role">{sk.description || `${(sk.content || '').length} 字`}</div>
+                <div className="channel-card-actions">
+                  <button className="btn btn-sm" onClick={() => start(sk)}>编辑</button>
+                  <button className="btn btn-sm btn-danger" onClick={async () => {
+                    if (!window.confirm(`删除技能「${sk.name}」？`)) return;
+                    await api.deleteSkill(sk.id); onChanged();
+                  }}>删除</button>
+                </div>
+              </div>
+            ))}
+            {skills.length === 0 && <div className="empty-hint">暂无技能</div>}
+          </div>
+          <div className="form-actions">
+            <label className="btn btn-ghost btn-sm">
+              📁 导入 SKILL.md
+              <input type="file" accept=".md,.txt" hidden onChange={async (e) => {
+                const f = e.target.files?.[0]; if (!f) return;
+                const text = await f.text();
+                const m = text.match(/^#\s+(.+)$/m);
+                setEditing({ id: 0, name: '' });
+                setName(m ? m[1].trim().slice(0, 40) : f.name.replace(/\.(md|txt)$/i, ''));
+                setContent(text);
+              }} />
+            </label>
+            <button className="btn btn-primary" onClick={() => start()}>＋ 新技能</button>
+          </div>
+        </>
+      )}
+      {editing && (
+        <>
+          <label>技能名<input value={name} onChange={(e) => setName(e.target.value)} placeholder="如：代码规范 / 大场面提示词SOP" /></label>
+          <label>一句话说明<input value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+          <label>技能正文（发任务时注入模型）
+            <textarea rows={12} value={content} onChange={(e) => setContent(e.target.value)} />
+          </label>
+          <div className="form-actions">
+            <button className="btn" onClick={() => setEditing(null)}>取消</button>
+            <button className="btn btn-primary" disabled={busy} onClick={() => void save()}>{busy ? '保存中…' : '保存'}</button>
+          </div>
+        </>
+      )}
+    </Modal>
   );
 }

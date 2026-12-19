@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type Attachment, type ChecklistItem, type Channel, type FeedItem, type Stats, type Task,
+  ApiError, type Agent, type Attachment, type ChecklistItem, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
-import { AgentManager, Avatar, ChannelManager, Modal, TaskCard, fmtTime, healthDot } from './components';
+import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot } from './components';
 
 type AuthState = 'checking' | 'setup' | 'login' | 'ready' | 'unreachable';
 
@@ -17,6 +17,8 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [skillMgrOpen, setSkillMgrOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [fold, setFold] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem('legion-fold') || '{}'); } catch { return {}; }
@@ -53,9 +55,10 @@ export default function App() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [chs, ags, st, tasks, cl] = await Promise.all([
+    const [chs, ags, st, tasks, cl, sk] = await Promise.all([
       api.channels(), api.agents(), api.stats().catch(() => null), api.tasks().catch(() => [] as Task[]),
       api.checklist().catch(() => [] as ChecklistItem[]),
+      api.skills().catch(() => [] as Skill[]),
     ]);
     chs.sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id - b.id);
     setChannels(chs);
@@ -63,6 +66,7 @@ export default function App() {
     if (st) setStats(st);
     setAllTasks(tasks);
     setChecklist(cl);
+    setSkills(sk);
     const cur = channelIdRef.current;
     const next = cur != null && chs.some((c) => c.id === cur) ? cur : chs[0]?.id ?? null;
     setChannelId(next);
@@ -237,6 +241,10 @@ export default function App() {
             <button className="fold-btn" onClick={() => toggleFold('checklist')}>{fold.checklist ? '▸' : '▾'} 📌 常态清单（{checklist.filter((c) => c.status !== 'done').length} 待办）</button>
             <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
           </div>
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
+            <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
+          </div>
           {!fold.checklist && (<ChecklistPanel items={checklist} notify={notify} onChanged={() => void loadAll()}
             onDispatch={async (item) => {
               if (!channel) return notify('先选频道', true);
@@ -314,10 +322,10 @@ export default function App() {
       </div>
 
       {channelMgrOpen && (
-        <ChannelManager channels={channels} onClose={() => setChannelMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
+        <ChannelManager channels={channels} skills={skills} onClose={() => setChannelMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
       )}
       {agentMgrOpen && (
-        <AgentManager agents={agents} onClose={() => setAgentMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
+        <AgentManager agents={agents} skills={skills} onClose={() => setAgentMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
       )}
       {settingsOpen && (
         <SettingsModal
@@ -329,6 +337,10 @@ export default function App() {
             setAuth('login');
           }}
         />
+      )}
+      {skillMgrOpen && (
+        <SkillManager skills={skills} onClose={() => setSkillMgrOpen(false)}
+          onChanged={() => void loadAll()} notify={notify} />
       )}
       {importOpen && (
         <ImportModal channels={channels} channelId={channelId} notify={notify}
