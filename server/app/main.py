@@ -1211,12 +1211,13 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     def cb_complete(tid: int, body: CompleteIn, agent: dict = Depends(require_agent)):
         task = agent_task(agent, tid)
         artifacts = [{"type": "url", "url": u} for u in body.artifact_urls]
-        set_task(tid, status="review", result=body.result, error=None,
+        st = finish_status(tid)
+        set_task(tid, status=st, result=body.result, error=None,
                  artifacts=json.dumps(artifacts), last_heartbeat=now_iso())
-        add_event(tid, "completed", "智能体回调完成，进入待验收")
+        add_event(tid, "completed", "智能体回调完成" + ("（免验收，直接完成）" if st == "done" else "，进入待验收"))
         add_message(task["channel_id"], "agent", agent["id"], agent["name"],
                     f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
-        return {"ok": True, "status": "review"}
+        return {"ok": True, "status": st}
 
     @app.post("/api/agent/tasks/{tid}/fail")
     def cb_fail(tid: int, body: ReasonIn, agent: dict = Depends(require_agent)):
