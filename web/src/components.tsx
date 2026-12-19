@@ -279,11 +279,12 @@ interface AgentForm {
   hasApiKey: boolean;
   duration: number;
   size: string;
+  insecureTls: boolean;
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false, duration: 10, size: '16:9',
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false, duration: 10, size: '16:9', insecureTls: false,
 });
 
 export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
@@ -310,6 +311,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       hasApiKey: !!a.has_api_key,
       duration: Number(a.config_public?.duration || 10),
       size: String(a.config_public?.size || '16:9'),
+      insecureTls: !!a.config_public?.insecure_tls,
     });
     setModels([]);
   }
@@ -325,6 +327,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       if (form.model.trim()) config.model = form.model.trim();
       if (form.adapter === 'openai_video') { config.duration = Number(form.duration) || 10; config.size = form.size; }
       if (form.adapter === 'openai_image') { config.size = form.size; }
+      if (form.insecureTls) config.insecure_tls = true;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
     } else {
       try {
@@ -474,6 +477,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
                     </label>
                   </div>
                 )}
+                <label className="check-label"><input type="checkbox" checked={form.insecureTls} onChange={(e) => setForm({ ...form, insecureTls: e.target.checked })} /> 忽略 HTTPS 证书校验（自签名内网服务勾选）</label>
                 <label>模型{form.adapter !== 'openai_compatible' ? '（可空）' : ''}
                   <div className="model-row">
                     {models.length > 0 ? (

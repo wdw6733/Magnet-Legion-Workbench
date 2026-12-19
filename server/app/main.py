@@ -99,6 +99,20 @@ def norm_base(url: str) -> str:
     return u
 
 
+def tls_verify(url: str) -> bool:
+    """内网/自签名地址跳过证书校验，公网地址正常校验。"""
+    import ipaddress
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or ""
+    if host in ("localhost",) or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        return True
+
+
 class DB:
     def __init__(self, data_dir: str):
         Path(data_dir).mkdir(parents=True, exist_ok=True)
@@ -583,7 +597,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 payload = {"model": model, "messages": [
                     {"role": "system", "content": agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。"},
                     {"role": "user", "content": f"# {task['title']}\n\n{task['body']}"}]}
-                async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+                async with httpx.AsyncClient(timeout=120, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
                     resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
                 if resp.status_code >= 400:
                     raise RuntimeError(f"上游 HTTP {resp.status_code}：{resp.text[:300]}")
@@ -621,7 +635,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 def abs_url(u: str) -> str:
                     return u if u.startswith("http") else origin + (u if u.startswith("/") else "/" + u)
 
-                async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+                async with httpx.AsyncClient(timeout=60, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
                     if adapter == "openai_image":
                         payload = {"prompt": prompt, "size": config.get("size") or "1:1",
                                    "response_format": "url"}
@@ -871,7 +885,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 key = key or ""
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
                 resp = await client.get(f"{base}/models", headers=headers)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f"连接上游失败：{str(e)[:200]}")
