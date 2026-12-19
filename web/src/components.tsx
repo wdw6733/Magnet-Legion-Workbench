@@ -536,7 +536,9 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
                 </div>
                 <div className="channel-card-actions">
                   <button className="btn btn-sm" onClick={() => ping(a)}>Ping</button>
-                  <button className="btn btn-sm" onClick={() => genToken(a)}>生成Token</button>
+                  {['muse_relay', 'launcher_bridge', 'webhook_service'].includes(a.adapter) && (
+                    <button className="btn btn-sm" title="给外部执行端回调工作台用的身份令牌" onClick={() => genToken(a)}>回调Token</button>
+                  )}
                   <button className="btn btn-sm" onClick={() => startEdit(a)}>编辑</button>
                   <button className="btn btn-sm" onClick={() => toggle(a)}>{a.enabled ? '停用' : '启用'}</button>
                   <button className="btn btn-sm btn-ghost-danger" onClick={() => remove(a)}>删除</button>
