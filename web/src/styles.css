@@ -375,3 +375,10 @@ a { color: var(--accent); }
 @media (max-width: 720px) { .task-split { grid-template-columns: 1fr; } }
 .check-label { display: flex !important; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); cursor: pointer; }
 .check-label input { width: auto !important; }
+
+.attach-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.attach-chip { display: inline-flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; font-size: 12.5px; max-width: 260px; }
+.attach-chip img { width: 34px; height: 34px; object-fit: cover; border-radius: 5px; }
+.attach-chip button { color: var(--muted); }
+.btn-attach { cursor: pointer; font-size: 17px; padding: 8px 10px; }
+.attach-img { max-height: 260px; width: auto; }

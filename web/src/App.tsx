@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type Channel, type FeedItem, type Stats, type Task,
+  api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
+  ApiError, type Agent, type Attachment, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
 import { AgentManager, Avatar, ChannelManager, Modal, TaskCard, fmtTime, healthDot } from './components';
 
@@ -345,6 +345,8 @@ function Composer({ channel, agents, notify, onSent }: {
   const [needsApproval, setNeedsApproval] = useState(false);
   const [selectedTags, setSelectedTags] = useState<string[]>(channel.default_tags || []);
   const [sending, setSending] = useState(false);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [uploading, setUploading] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -378,13 +380,26 @@ function Composer({ channel, agents, notify, onSent }: {
     taRef.current?.focus();
   }
 
+  async function addFiles(files: FileList | File[]) {
+    const list = Array.from(files);
+    if (!list.length) return;
+    setUploading(true);
+    try {
+      for (const f of list) {
+        const att = await api.upload(f);
+        setAttachments((v) => [...v, att]);
+      }
+    } catch (e) { notify(e instanceof Error ? e.message : '上传失败', true); }
+    finally { setUploading(false); }
+  }
+
   async function send() {
     const body = text.trim();
-    if (!body || sending) return;
+    if ((!body && attachments.length === 0) || sending) return;
     setSending(true);
     try {
       if (mode === 'message') {
-        await api.sendMessage(channel.id, body);
+        await api.sendMessage(channel.id, body, attachments);
       } else {
         const title = body.split('\n')[0].slice(0, 80);
         // 手打 @成员名 也算指定，不依赖弹窗点选
@@ -402,6 +417,7 @@ function Composer({ channel, agents, notify, onSent }: {
           assign_mode: effMode,
           agent_id: effAgent?.id,
           needs_approval: needsApproval,
+          attachments,
         });
         if (assignMode === 'mention' && !mention) {
           notify('已发任务，但未选 @ 成员，后端可能按自动认领处理', true);
@@ -410,6 +426,7 @@ function Composer({ channel, agents, notify, onSent }: {
         }
       }
       setText('');
+      setAttachments([]);
       setMention(null);
       setAssignMode('auto');
       setNeedsApproval(false);
@@ -478,7 +495,23 @@ function Composer({ channel, agents, notify, onSent }: {
         </div>
       )}
 
-      <div className="composer-input-row">
+      {attachments.length > 0 && (
+        <div className="attach-bar">
+          {attachments.map((a, i) => (
+            <span key={i} className="attach-chip">
+              {/\.(png|jpe?g|webp|gif)$/i.test(a.url) ? <img src={fileUrl(a.url)} alt={a.name} /> : '📎'} {a.name}
+              <button onClick={() => setAttachments((v) => v.filter((_, j) => j !== i))}>✕</button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="composer-input-row"
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => { e.preventDefault(); void addFiles(e.dataTransfer.files); }}>
+        <label className="btn btn-ghost btn-attach" title="添加图片/文件附件（也可粘贴或拖拽）">
+          {uploading ? '⏳' : '📎'}
+          <input type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = ''; }} />
+        </label>
         <textarea
           ref={taRef}
           value={text}
@@ -489,6 +522,7 @@ function Composer({ channel, agents, notify, onSent }: {
               : `在「${channel.name}」发言… 回车发送`
           }
           onChange={(e) => onTextChange(e.target.value)}
+          onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); void addFiles(e.clipboardData.files); } }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey && mentionQuery == null) {
               e.preventDefault();
@@ -497,7 +531,7 @@ function Composer({ channel, agents, notify, onSent }: {
             if (e.key === 'Escape') setMentionQuery(null);
           }}
         />
-        <button className="btn btn-primary btn-send" disabled={sending || !text.trim()} onClick={() => void send()}>
+        <button className="btn btn-primary btn-send" disabled={sending || uploading || (!text.trim() && attachments.length === 0)} onClick={() => void send()}>
           {sending ? '发送中…' : mode === 'task' ? '下发任务' : '发送'}
         </button>
       </div>

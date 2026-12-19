@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import File, UploadFile, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -235,7 +235,7 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
          "created_at": r["created_at"], "updated_at": r["updated_at"],
          "claimed_at": r["claimed_at"], "finished_at": r["finished_at"],
          "attempts": r["attempts"], "needs_approval": bool(r["needs_approval"]),
-         "artifacts": jload(r.get("artifacts"), [])}
+         "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), [])}
     if detail:
         t["events"] = db.q("SELECT id,kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id",
                            (r["id"],))
@@ -245,7 +245,7 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
 def pub_message(r: dict) -> dict:
     return {"id": r["id"], "channel_id": r["channel_id"], "author_type": r["author_type"],
             "author_id": r["author_id"], "author_name": r["author_name"],
-            "body": r["body"], "created_at": r["created_at"]}
+            "body": r["body"], "created_at": r["created_at"], "attachments": jload(r.get("attachments"), [])}
 
 
 # ---------------------------------------------------------------- request models
@@ -293,7 +293,8 @@ class ModelsIn(BaseModel):
     agent_id: Optional[int] = None
 
 class MessageIn(BaseModel):
-    body: str
+    body: str = ""
+    attachments: list[dict] = Field(default_factory=list)
 
 class TaskIn(BaseModel):
     channel_id: int
@@ -302,6 +303,7 @@ class TaskIn(BaseModel):
     tags: list[str] = Field(default_factory=list)
     priority: int = 1
     assign_mode: str = "auto"
+    attachments: list[dict] = Field(default_factory=list)
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -343,6 +345,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     data_dir = data_dir or os.environ.get("DATA_DIR", "/data")
     lease_seconds = int(os.environ.get("LEASE_SECONDS", "1800"))
     db = DB(data_dir)
+    for tbl in ("messages", "tasks"):
+        cols = [r["name"] for r in db.q(f"PRAGMA table_info({tbl})")]
+        if "attachments" not in cols:
+            db.x(f"ALTER TABLE {tbl} ADD COLUMN attachments TEXT DEFAULT '[]'")
     seed(db)
 
     @asynccontextmanager
@@ -364,9 +370,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 pass
 
     def add_message(channel_id: int, author_type: str, author_id: Optional[int],
-                    author_name: str, body: str) -> dict:
-        mid = db.x("INSERT INTO messages(channel_id,author_type,author_id,author_name,body,created_at)"
-                   " VALUES(?,?,?,?,?,?)", (channel_id, author_type, author_id, author_name, body, now_iso()))
+                    author_name: str, body: str, attachments: Optional[list] = None) -> dict:
+        mid = db.x("INSERT INTO messages(channel_id,author_type,author_id,author_name,body,attachments,created_at)"
+                   " VALUES(?,?,?,?,?,?,?)", (channel_id, author_type, author_id, author_name, body,
+                                              json.dumps(attachments or []), now_iso()))
         msg = pub_message(db.one("SELECT * FROM messages WHERE id=?", (mid,)))
         publish("message.created", msg)
         return msg
@@ -594,9 +601,27 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 headers = {"Content-Type": "application/json"}
                 if secret:
                     headers["Authorization"] = f"Bearer {secret}"
+                user_content: object = f"# {task['title']}\n\n{task['body']}"
+                atts = jload(task.get("attachments"), [])
+                img_atts = [a for a in atts if str(a.get("mime", "")).startswith("image/")
+                            or str(a.get("url", "")).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))]
+                if img_atts:
+                    import base64 as _b64
+                    parts: list = [{"type": "text", "text": user_content}]
+                    for a in img_atts[:4]:
+                        fname = str(a.get("url", "")).rsplit("/", 1)[-1]
+                        fpath = pathlib.Path(data_dir) / "uploads" / fname
+                        if fpath.exists():
+                            mime = a.get("mime") or "image/png"
+                            parts.append({"type": "image_url", "image_url": {
+                                "url": f"data:{mime};base64,{_b64.b64encode(fpath.read_bytes()).decode()}"}})
+                    other = [a["name"] for a in atts if a not in img_atts]
+                    if other:
+                        parts[0]["text"] += "\n\n附件文件：" + "、".join(other)
+                    user_content = parts
                 payload = {"model": model, "messages": [
                     {"role": "system", "content": agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。"},
-                    {"role": "user", "content": f"# {task['title']}\n\n{task['body']}"}]}
+                    {"role": "user", "content": user_content}]}
                 async with httpx.AsyncClient(timeout=120, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
                     resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
                 if resp.status_code >= 400:
@@ -945,6 +970,30 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         return {"ok": ok, "detail": detail}
 
     # ---------- feed / messages ----------
+    # ---------- 附件上传 ----------
+    @app.post("/api/upload", dependencies=[Depends(require_auth)])
+    async def upload(file: UploadFile = File(...)):
+        import secrets as _secrets
+        raw = await file.read()
+        if len(raw) > 50 * 1024 * 1024:
+            raise HTTPException(413, "文件超过 50MB 上限")
+        ext = pathlib.Path(file.filename or "").suffix.lower()[:10]
+        name = f"{_secrets.token_hex(12)}{ext}"
+        updir = pathlib.Path(data_dir) / "uploads"
+        updir.mkdir(parents=True, exist_ok=True)
+        (updir / name).write_bytes(raw)
+        return {"name": file.filename or name, "url": f"/api/files/{name}",
+                "size": len(raw), "mime": file.content_type or ""}
+
+    @app.get("/api/files/{name}")
+    def serve_file(name: str):
+        if "/" in name or ".." in name:
+            raise HTTPException(400, "bad name")
+        f = pathlib.Path(data_dir) / "uploads" / name
+        if not f.exists():
+            raise HTTPException(404, "文件不存在")
+        return FileResponse(f)
+
     @app.delete("/api/channels/{cid}/feed", dependencies=[Depends(require_auth)])
     def clear_feed(cid: int):
         """清屏：删本频道全部消息与已结束任务，执行中的任务保留。"""
@@ -982,7 +1031,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     def post_message(cid: int, body: MessageIn):
         if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):
             raise HTTPException(404, "channel not found")
-        return add_message(cid, "leader", None, "总领导", body.body)
+        return add_message(cid, "leader", None, "总领导", body.body, body.attachments)
 
     # ---------- tasks ----------
     def needs_approval_check(body: TaskIn) -> bool:
@@ -1009,10 +1058,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 body.agent_id = hit["id"]
         approval = needs_approval_check(body)
         tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
-                   "needs_approval,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   "needs_approval,attachments,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                    (body.channel_id, body.title, body.body, json.dumps(body.tags), body.priority,
                     body.assign_mode, "pending_approval" if approval else "queued",
-                    body.agent_id, int(approval), now_iso(), now_iso()))
+                    body.agent_id, int(approval), json.dumps(body.attachments), now_iso(), now_iso()))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
         task = get_task(tid)
         publish("task.created", pub_task(db, task))

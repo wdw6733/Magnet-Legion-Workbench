@@ -63,6 +63,8 @@ export interface Artifact {
   path?: string;
 }
 
+export interface Attachment { name: string; url: string; size?: number; mime?: string }
+
 export interface Task {
   id: number;
   channel_id: number;
@@ -83,6 +85,7 @@ export interface Task {
   attempts?: number;
   needs_approval?: boolean;
   events?: TaskEvent[];
+  attachments?: Attachment[];
   artifacts?: Artifact[];
 }
 
@@ -93,6 +96,7 @@ export interface Message {
   author_id?: number | null;
   author_name?: string;
   body: string;
+  attachments?: Attachment[];
   created_at?: string;
 }
 
@@ -206,8 +210,19 @@ export const api = {
     request<FeedItem[]>(`/channels/${channelId}/feed?limit=${limit}`),
   clearFeed: (channelId: number) =>
     request<{ ok: boolean; kept_running: number }>(`/channels/${channelId}/feed`, { method: 'DELETE' }),
-  sendMessage: (channelId: number, body: string) =>
-    post<Message>(`/channels/${channelId}/messages`, { body }),
+  sendMessage: (channelId: number, body: string, attachments: Attachment[] = []) =>
+    post<Message>(`/channels/${channelId}/messages`, { body, attachments }),
+  upload: async (file: File): Promise<Attachment> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const token = localStorage.getItem('mlw_token') || '';
+    const resp = await fetch(`${getServerUrl()}/api/upload`, {
+      method: 'POST', body: fd,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!resp.ok) throw new Error(`上传失败 (${resp.status})`);
+    return resp.json();
+  },
 
   tasks: (params?: { status?: string; channel_id?: number }) => {
     const q = new URLSearchParams();
@@ -223,6 +238,7 @@ export const api = {
     tags?: string[];
     priority?: string;
     assign_mode: 'auto' | 'mention' | 'broadcast';
+    attachments?: Attachment[];
     agent_id?: number;
     needs_approval?: boolean;
   }) => post<Task>('/tasks', body),
@@ -306,4 +322,8 @@ export function subscribeEvents(handlers: SseHandlers): () => void {
     stopped = true;
     controller?.abort();
   };
+}
+
+export function fileUrl(url: string): string {
+  return url.startsWith('http') ? url : `${getServerUrl()}${url}`;
 }

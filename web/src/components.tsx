@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, type Adapter, type Agent, type Channel, type Task, type TaskStatus } from './api';
+import { api, fileUrl, type Adapter, type Agent, type Attachment, type Channel, type Task, type TaskStatus } from './api';
 
 export const ADAPTER_LABEL: Record<Adapter, string> = {
   openai_compatible: 'OpenAI兼容 API（对话）',
@@ -144,6 +144,7 @@ export function TaskCard({ task, agents, onChanged, notify }: TaskCardProps) {
         <div className="task-col">
           <div className="task-col-title">📤 任务</div>
           <div className="task-body">{task.body && task.body !== task.title ? task.body : task.title}</div>
+          <AttachmentList items={task.attachments} />
         </div>
         <div className="task-col">
           <div className="task-col-title">📥 回复 / 结果</div>
@@ -642,5 +643,21 @@ export function ChannelManager({ channels, onClose, onChanged, notify }: Channel
         <button className="btn btn-primary" onClick={() => setForm({ name: '', icon: '💬', tags: '' })}>＋ 新建频道</button>
       )}
     </Modal>
+  );
+}
+
+export function AttachmentList({ items }: { items?: Attachment[] }) {
+  if (!items || items.length === 0) return null;
+  return (
+    <div className="task-artifacts">
+      {items.map((a, i) => {
+        const url = fileUrl(a.url);
+        if (/\.(png|jpe?g|webp|gif)(\?|$)/i.test(a.url) || (a.mime || '').startsWith('image/'))
+          return <a key={i} href={url} target="_blank" rel="noreferrer"><img className="task-media attach-img" src={url} alt={a.name} /></a>;
+        if (/\.mp4(\?|$)/i.test(a.url) || (a.mime || '').startsWith('video/'))
+          return <video key={i} className="task-media" src={url} controls preload="metadata" />;
+        return <a key={i} href={url} target="_blank" rel="noreferrer">📎 {a.name}</a>;
+      })}
+    </div>
   );
 }
