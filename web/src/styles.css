@@ -373,3 +373,5 @@ a { color: var(--accent); }
 .task-waiting { color: var(--muted); font-size: 13px; }
 .task-media { max-width: 100%; border-radius: 10px; display: block; }
 @media (max-width: 720px) { .task-split { grid-template-columns: 1fr; } }
+.check-label { display: flex !important; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.check-label input { width: auto !important; }
