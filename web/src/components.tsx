@@ -309,7 +309,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       concurrency: a.concurrency ?? 1,
       weight: a.weight ?? 1,
       config: JSON.stringify(a.config_public || {}, null, 2),
-      baseUrl: String(a.config_public?.base_url || ''),
+      baseUrl: String(a.config_public?.base_url || a.config_public?.webhook_url || a.config_public?.relay_url || a.config_public?.bridge_url || ''),
       apiKey: '',
       model: String(a.config_public?.model || ''),
       models: (a.config_public?.models as string[]) || (a.config_public?.model ? [String(a.config_public.model)] : []),
@@ -338,12 +338,18 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       if (form.insecureTls) config.insecure_tls = true;
       if (form.autoAccept) config.auto_accept = true;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
+    } else if (form.adapter === 'webhook_service') {
+      if (!form.baseUrl.trim()) return notify('请填 Webhook 地址', true);
+      config = { webhook_url: form.baseUrl.trim() };
+      if (form.autoAccept) config.auto_accept = true;
+      if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
     } else {
       try {
         config = JSON.parse(form.config || '{}') as Record<string, unknown>;
       } catch {
         return notify('配置 JSON 格式不对，请检查', true);
       }
+      if (form.autoAccept) config.auto_accept = true;
     }
     const payload = {
       name: form.name.trim(),
@@ -465,7 +471,17 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
               <label>并发上限<input type="number" min={1} value={form.concurrency} onChange={(e) => setForm({ ...form, concurrency: Number(e.target.value) })} /></label>
               <label>路由权重<input type="number" step="0.1" min={0} value={form.weight} onChange={(e) => setForm({ ...form, weight: Number(e.target.value) })} /></label>
             </div>
-            {['openai_compatible', 'openai_video', 'openai_image'].includes(form.adapter) ? (
+            {form.adapter === 'webhook_service' ? (
+              <>
+                <label>Webhook 地址
+                  <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://<服务器地址>:8931/hook" spellCheck={false} />
+                </label>
+                <label>共享密钥
+                  <input type="password" value={form.apiKey} onChange={(e) => setForm({ ...form, apiKey: e.target.value })} placeholder={form.hasApiKey ? '已保存，留空不修改' : '与外部服务约定的密钥'} spellCheck={false} />
+                </label>
+                <p className="form-hint">保存后点成员卡片「回调Token」生成令牌，填到外部服务的配置里，它才能回报结果。</p>
+              </>
+            ) : ['openai_compatible', 'openai_video', 'openai_image'].includes(form.adapter) ? (
               <>
                 <label>API 地址
                   <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://服务器地址:端口/v1" spellCheck={false} />

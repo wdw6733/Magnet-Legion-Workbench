@@ -255,8 +255,10 @@ export default function App() {
               item.kind === 'message' ? (
                 <MessageRow key={`m-${item.id}`} item={item} />
               ) : (
-                <div key={`t-${item.id}`} className="feed-task">
-                  <TaskCard task={item} agents={agents} onChanged={() => void loadAll()} notify={notify} />
+                <div key={`t-${item.id}`} className="feed-task-line">
+                  <span className="feed-task-badge">📋 任务 #{item.id}</span>
+                  <span className="feed-task-title">{item.title}</span>
+                  <span className="feed-task-meta">{item.agent_name ? `→ ${item.agent_name}` : ''} · 产出看右侧 →</span>
                 </div>
               ),
             )}
@@ -281,7 +283,9 @@ export default function App() {
 
         <aside className="board">
           <div className="board-head">📊 任务进度 <span className="board-live">● 实时</span></div>
-          <TaskBoard tasks={allTasks} channels={channels} onJump={(cid) => { setChannelId(cid); void loadFeed(cid); }} />
+          <TaskBoard tasks={allTasks} channels={channels} agents={agents}
+            onChanged={() => void loadAll()} notify={notify}
+            onJump={(cid) => { setChannelId(cid); void loadFeed(cid); }} />
         </aside>
       </div>
 
@@ -314,30 +318,29 @@ const BOARD_GROUPS: { key: string; label: string; statuses: string[] }[] = [
   { key: 'queued', label: '🕐 排队', statuses: ['queued'] },
   { key: 'review', label: '👀 待验收', statuses: ['review'] },
   { key: 'blocked', label: '⚠ 阻塞/失败', statuses: ['blocked', 'failed'] },
-  { key: 'done', label: '✅ 已完成', statuses: ['done'] },
+  { key: 'done', label: '✅ 已完成', statuses: ['done', 'cancelled'] },
 ];
 
-function TaskBoard({ tasks, channels, onJump }: {
-  tasks: Task[]; channels: Channel[]; onJump: (cid: number) => void;
+function TaskBoard({ tasks, channels, agents, onJump, onChanged, notify }: {
+  tasks: Task[]; channels: Channel[]; agents: Agent[];
+  onJump: (cid: number) => void; onChanged: () => void;
+  notify: (m: string, e?: boolean) => void;
 }) {
-  const chName = (id: number) => channels.find((c) => c.id === id)?.name || '';
   const sorted = [...tasks].sort((a, b) => b.id - a.id);
-  if (sorted.length === 0) return <div className="board-empty">暂无任务，下发后这里实时显示进度</div>;
+  if (sorted.length === 0) return <div className="board-empty">暂无任务，下发后产出和进度在这里实时显示</div>;
   return (
     <div className="board-body">
       {BOARD_GROUPS.map((g) => {
-        const items = sorted.filter((t) => g.statuses.includes(t.status)).slice(0, g.key === 'done' ? 8 : 30);
+        const items = sorted.filter((t) => g.statuses.includes(t.status)).slice(0, g.key === 'done' ? 10 : 30);
         if (items.length === 0) return null;
         return (
           <div key={g.key} className="board-group">
             <div className="board-group-title">{g.label} <span>{items.length}</span></div>
             {items.map((t) => (
-              <button key={t.id} type="button" className="board-item" onClick={() => onJump(t.channel_id)} title="点击跳到所在频道">
-                <span className="board-item-title">#{t.id} {t.title}</span>
-                <span className="board-item-meta">
-                  {chName(t.channel_id)}{t.agent_name ? ` · ${t.agent_name}` : ''} · {fmtTime(t.created_at)}
-                </span>
-              </button>
+              <div key={t.id} className="board-card" onDoubleClick={() => onJump(t.channel_id)}>
+                <div className="board-card-channel">{channels.find((c) => c.id === t.channel_id)?.name || ''}</div>
+                <TaskCard task={t} agents={agents} onChanged={onChanged} notify={notify} />
+              </div>
             ))}
           </div>
         );
