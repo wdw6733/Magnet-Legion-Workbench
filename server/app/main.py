@@ -676,8 +676,14 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if ref.startswith("sk-") or len(ref) > 40:
             return ref, None  # 误把真 key 填进 secret_ref：直接使用，绝不回显
         val = os.environ.get(ref)
+        if not val:  # 再查 /secrets 文件（ref 本名 / 小写连字符名）
+            for cand in (ref, ref.lower().replace("_", "-")):
+                fp = pathlib.Path("/secrets") / cand
+                if fp.is_file():
+                    val = fp.read_text().strip()
+                    break
         if not val:
-            return None, f"缺少环境变量 {ref}（secret_ref 指向的密钥未配置）"
+            return None, f"缺少密钥 {ref}（环境变量与 /secrets 均未配置）"
         return val, None
 
     async def fail_and_maybe_reroute(task: dict, reason: str, auto_reroute: bool = True) -> None:

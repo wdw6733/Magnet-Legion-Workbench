@@ -551,7 +551,7 @@ function Composer({ channel, agents, notify, onSent }: {
   const mentionCandidates = useMemo(() => {
     if (mentionQuery == null) return [];
     const q = mentionQuery.toLowerCase();
-    return agents.filter((a) => a.enabled && a.name.toLowerCase().includes(q)).slice(0, 8);
+    return agents.filter((a) => a.enabled && a.name.toLowerCase().includes(q)).slice(0, 20);
   }, [mentionQuery, agents]);
 
   function onTextChange(v: string) {
