@@ -981,6 +981,62 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                                      f"中转站池子已试完仍未完成。最后情况：{last_err}")
                     return
 
+            if adapter == "launcher_bridge":
+                bridge_url = str(config.get("bridge_url") or "").rstrip("/")
+                account = str(config.get("account") or "").strip()
+                if not bridge_url:
+                    await block_task(get_task(task_id),
+                                     f"{agent['name']} 配置缺失：bridge_url 未配置。")
+                    return
+                secret, err = secret_for(config)
+                if err:
+                    await block_task(get_task(task_id), f"{agent['name']} {err}。")
+                    return
+                intent = f"# {task['title']}\n\n{task['body']}" + skill_text(db, task, agent)
+                headers = {"Content-Type": "application/json"}
+                if secret:
+                    headers["Authorization"] = f"Bearer {secret}"
+                async with httpx.AsyncClient(timeout=30) as client:
+                    resp = await client.post(f"{bridge_url}/v1/tasks", headers=headers, json={
+                        "intent": intent, "to": account or None,
+                        "capability": ["chat.send", "chat.read"], "inputs": {}})
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"拉取桥入队 HTTP {resp.status_code}：{resp.text[:300]}")
+                    bid = str(resp.json().get("id") or "")
+                    add_event(task_id, "bridge_dispatched",
+                              f"已入队拉取桥 {bid}" + (f" → {account}" if account else "（桥内分配）"))
+                    waited, last_state = 0, ""
+                    while waited < 3600:
+                        await asyncio.sleep(10)
+                        waited += 10
+                        if get_task(task_id)["status"] in ("cancelled",):
+                            return
+                        set_task(task_id, last_heartbeat=now_iso())
+                        try:
+                            r2 = await client.get(f"{bridge_url}/v1/tasks/{bid}", headers=headers)
+                            if r2.status_code >= 400:
+                                continue
+                            info = r2.json()
+                        except Exception:
+                            continue
+                        st = str(info.get("state") or "")
+                        if st and st != last_state:
+                            last_state = st
+                            add_event(task_id, "bridge_progress", f"拉取桥状态：{st}")
+                        if st == "done":
+                            set_task(task_id, status=finish_status(task_id),
+                                     result=str(info.get("result") or "（桥回单为空）"), error=None)
+                            add_event(task_id, "completed", "拉取桥回单完成")
+                            add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                                        f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
+                            return
+                        if st in ("failed", "blocked", "cancelled", "rejected"):
+                            await block_task(get_task(task_id),
+                                             f"拉取桥回单 {st}：{str(info.get('result') or '')[:500]}")
+                            return
+                    await block_task(get_task(task_id), "拉取桥等待超时（1 小时）：电脑 puller 是否在运行？")
+                    return
+
             # 入队式适配器：POST 到配置地址，成功后 running 等回调
             url_key = {"muse_relay": "relay_url", "launcher_bridge": "bridge_url",
                        "webhook_service": "webhook_url"}[adapter]
