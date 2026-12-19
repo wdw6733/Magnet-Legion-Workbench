@@ -323,7 +323,7 @@ a { color: var(--accent); }
 .toast-err { border-color: rgba(248, 113, 113, 0.65); }
 
 /* ---------- 响应式 ---------- */
-@media (max-width: 900px) {
+@media (max-width: 1200px) {
   .only-mobile { display: inline-flex; }
   .brand-name { font-size: 15px; }
   .stats-bar .stat-agents, .stats-bar .stat-queued { display: none; }
