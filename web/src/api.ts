@@ -228,6 +228,7 @@ export const api = {
   updateChecklist: (id: number, body: Partial<ChecklistItem>) =>
     request<ChecklistItem>(`/checklist/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteChecklist: (id: number) => request(`/checklist/${id}`, { method: 'DELETE' }),
+  clearChecklist: () => request('/checklist', { method: 'DELETE' }),
   importItems: (body: { text: string; target: string; channel_id?: number; source?: string }) =>
     post<{ ok: boolean; created: number }>('/import', body),
   clearFeed: (channelId: number) =>

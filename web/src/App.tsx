@@ -239,7 +239,13 @@ export default function App() {
 
           <div className="side-section-title">
             <button className="fold-btn" onClick={() => toggleFold('checklist')}>{fold.checklist ? '▸' : '▾'} 📌 常态清单（{checklist.filter((c) => c.status !== 'done').length} 待办）</button>
-            <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
+            <span>
+              <button className="link-btn" onClick={async () => {
+                if (!window.confirm('清空常态清单（进行中的保留）？')) return;
+                await api.clearChecklist(); void loadAll();
+              }}>清空</button>
+              <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
+            </span>
           </div>
           <div className="side-section-title">
             <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>

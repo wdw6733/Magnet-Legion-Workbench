@@ -1573,6 +1573,12 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         publish("checklist.updated", {"id": cid})
         return {"ok": True}
 
+    @app.delete("/api/checklist", dependencies=[Depends(require_auth)])
+    def clear_checklist():
+        db.x("DELETE FROM checklist WHERE status!='doing'")
+        publish("checklist.updated", {})
+        return {"ok": True}
+
     @app.post("/api/import", dependencies=[Depends(require_auth)])
     def import_items(body: ImportIn, bg: BackgroundTasks):
         """导入外部任务/回话：支持 JSON 数组、逐行列表、以及
