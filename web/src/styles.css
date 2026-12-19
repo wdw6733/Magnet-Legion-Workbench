@@ -357,3 +357,10 @@ a { color: var(--accent); }
 .model-row { display: flex; gap: 8px; }
 .model-row select, .model-row input { flex: 1; min-width: 0; }
 .model-row .btn { white-space: nowrap; }
+
+/* 卡片按钮防溢出错位 */
+.channel-card-actions { flex-wrap: wrap; }
+.agent-admin, .channel-card { min-width: 0; overflow: hidden; }
+.agent-admin-actions, .channel-card-actions { max-width: 100%; }
+.agent-admin .btn-sm, .channel-card .btn-sm { padding: 5px 9px; font-size: 12.5px; }
+.agent-admin-info { min-width: 0; overflow-wrap: anywhere; }
