@@ -130,7 +130,8 @@ export function getServerUrl(): string {
 }
 
 export function setServerUrl(url: string) {
-  const v = url.trim().replace(/\/+$/, '');
+  let v = url.trim().replace(/\/+$/, '');
+  if (v && !/^https?:\/\//i.test(v)) v = `http://${v}`;
   if (v) localStorage.setItem(SERVER_KEY, v);
   else localStorage.removeItem(SERVER_KEY);
 }
@@ -168,7 +169,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) headers.Authorization = `Bearer ${token}`;
   let resp: Response;
   try {
-    resp = await fetch(`${apiBase()}${path}`, { ...init, headers });
+    resp = await fetch(`${apiBase()}${path}`, { ...init, headers, signal: AbortSignal.timeout(10000) });
   } catch {
     throw new ApiError(0, '连不上后端，请检查后端地址与网络');
   }
