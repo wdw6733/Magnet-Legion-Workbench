@@ -931,6 +931,24 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         return {"ok": ok, "detail": detail}
 
     # ---------- feed / messages ----------
+    @app.delete("/api/channels/{cid}/feed", dependencies=[Depends(require_auth)])
+    def clear_feed(cid: int):
+        """清屏：删本频道全部消息与已结束任务，执行中的任务保留。"""
+        if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):
+            raise HTTPException(404, "频道不存在")
+        running = [r["id"] for r in db.q(
+            "SELECT id FROM tasks WHERE channel_id=? AND status IN ('claimed','running')", (cid,))]
+        if running:
+            ph = ",".join("?" * len(running))
+            db.x(f"DELETE FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE channel_id=? AND id NOT IN ({ph}))", (cid, *running))
+            db.x(f"DELETE FROM tasks WHERE channel_id=? AND id NOT IN ({ph})", (cid, *running))
+        else:
+            db.x("DELETE FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE channel_id=?)", (cid,))
+            db.x("DELETE FROM tasks WHERE channel_id=?", (cid,))
+        db.x("DELETE FROM messages WHERE channel_id=?", (cid,))
+        bus.publish("feed.cleared", {"channel_id": cid})
+        return {"ok": True, "kept_running": len(running)}
+
     @app.get("/api/channels/{cid}/feed", dependencies=[Depends(require_auth)])
     def feed(cid: int, limit: int = 100):
         if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):

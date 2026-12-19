@@ -232,6 +232,14 @@ export default function App() {
               </span>
             )}
             <span className="chat-conn">{sseOn ? '● 实时' : '○ 轮询兜底'}</span>
+            {channel && (
+              <button className="btn btn-ghost btn-sm" title="清空本频道消息与已结束任务（执行中的保留）"
+                onClick={async () => {
+                  if (!window.confirm('清空本频道全部消息和已结束任务？执行中的任务保留，此操作不可恢复。')) return;
+                  try { await api.clearFeed(channel.id); await refresh(); notify('已清屏'); }
+                  catch (e) { notify(e instanceof Error ? e.message : '清屏失败', true); }
+                }}>🧹 清屏</button>
+            )}
           </div>
 
           <div className="feed" ref={feedRef}>

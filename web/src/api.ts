@@ -204,6 +204,8 @@ export const api = {
 
   feed: (channelId: number, limit = 100) =>
     request<FeedItem[]>(`/channels/${channelId}/feed?limit=${limit}`),
+  clearFeed: (channelId: number) =>
+    request<{ ok: boolean; kept_running: number }>(`/channels/${channelId}/feed`, { method: 'DELETE' }),
   sendMessage: (channelId: number, body: string) =>
     post<Message>(`/channels/${channelId}/messages`, { body }),
 
