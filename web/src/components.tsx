@@ -277,6 +277,7 @@ interface AgentForm {
   baseUrl: string;
   apiKey: string;
   model: string;
+  models: string[];
   hasApiKey: boolean;
   duration: number;
   size: string;
@@ -286,7 +287,7 @@ interface AgentForm {
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false,
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false,
 });
 
 export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
@@ -310,6 +311,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       baseUrl: String(a.config_public?.base_url || ''),
       apiKey: '',
       model: String(a.config_public?.model || ''),
+      models: (a.config_public?.models as string[]) || (a.config_public?.model ? [String(a.config_public.model)] : []),
       hasApiKey: !!a.has_api_key,
       duration: Number(a.config_public?.duration || 10),
       size: String(a.config_public?.size || '16:9'),
@@ -325,9 +327,10 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
     let config: Record<string, unknown>;
     if (['openai_compatible', 'openai_video', 'openai_image'].includes(form.adapter)) {
       if (!form.baseUrl.trim()) return notify('请填 API 地址', true);
-      if (form.adapter === 'openai_compatible' && !form.model.trim()) return notify('请先获取并选择模型', true);
+      if (form.adapter === 'openai_compatible' && form.models.length === 0 && !form.model.trim()) return notify('请先获取并选择模型', true);
       config = { base_url: form.baseUrl.trim().replace(/\/$/, '') };
-      if (form.model.trim()) config.model = form.model.trim();
+      const ms = form.models.length ? form.models : (form.model.trim() ? [form.model.trim()] : []);
+      if (ms.length) { config.models = ms; config.model = ms[0]; }
       if (form.adapter === 'openai_video') { config.duration = Number(form.duration) || 10; const szs = form.sizes.length ? form.sizes : ['16:9']; config.sizes = szs; config.size = szs[0]; }
       if (form.adapter === 'openai_image') { const szs2 = form.sizes.length ? form.sizes : ['1:1']; config.sizes = szs2; config.size = szs2[0]; }
       if (form.insecureTls) config.insecure_tls = true;
@@ -405,7 +408,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       if (r.models.length === 0) notify('上游没返回模型，检查地址和 key', true);
       else {
         notify(`已获取 ${r.models.length} 个模型`);
-        if (!form.model && r.models.length > 0) setForm({ ...form, model: r.models[0] });
+        if (form.models.length === 0 && r.models.length > 0) setForm({ ...form, model: r.models[0], models: [r.models[0]] });
       }
     } catch (e) {
       notify(e instanceof Error ? e.message : '获取模型失败', true);
@@ -487,11 +490,21 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
                   </div>
                 )}
                 <label className="check-label"><input type="checkbox" checked={form.insecureTls} onChange={(e) => setForm({ ...form, insecureTls: e.target.checked })} /> 忽略 HTTPS 证书校验（自签名内网服务勾选）</label>
-                <label>模型{form.adapter !== 'openai_compatible' ? '（可空）' : ''}
+                <label>模型（可多选，每个模型各答一份）{form.adapter !== 'openai_compatible' ? '（可空）' : ''}
+                  {form.models.length > 0 && (
+                    <div className="size-chips">
+                      {form.models.map((m) => (
+                        <span key={m} className="attach-chip">{m}
+                          <button type="button" onClick={() => setForm({ ...form, models: form.models.filter((x) => x !== m) })}>✕</button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <div className="model-row">
                     {models.length > 0 ? (
-                      <select value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })}>
-                        {models.map((m) => <option key={m} value={m}>{m}</option>)}
+                      <select value="" onChange={(e) => { const v = e.target.value; if (v && !form.models.includes(v)) setForm({ ...form, models: [...form.models, v], model: v }); }}>
+                        <option value="">＋ 添加模型（可多选）</option>
+                        {models.filter((m) => !form.models.includes(m)).map((m) => <option key={m} value={m}>{m}</option>)}
                       </select>
                     ) : (
                       <input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder="点右侧自动获取，或手动填" spellCheck={false} />

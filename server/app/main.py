@@ -619,21 +619,26 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     if other:
                         parts[0]["text"] += "\n\n附件文件：" + "、".join(other)
                     user_content = parts
-                payload = {"model": model, "messages": [
-                    {"role": "system", "content": agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。"},
-                    {"role": "user", "content": user_content}]}
-                async with httpx.AsyncClient(timeout=120, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
-                    resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"上游 HTTP {resp.status_code}：{resp.text[:300]}")
-                try:
-                    data = resp.json()
-                except Exception:
-                    raise RuntimeError(
-                        f"上游返回的不是 JSON（HTTP {resp.status_code}）：{resp.text[:200]}。"
-                        f"多半是 API 地址填错，当前请求的是 {base}/chat/completions，"
-                        "地址应形如 http://服务器:端口/v1")
-                result = data["choices"][0]["message"]["content"]
+                model_list = config.get("models") or [model]
+                results = []
+                async with httpx.AsyncClient(timeout=300, follow_redirects=True, verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
+                    for m in model_list:
+                        payload = {"model": m, "messages": [
+                            {"role": "system", "content": agent["role"] or "你是 Agent 军团成员，认真完成任务并给出可直接使用的成果。"},
+                            {"role": "user", "content": user_content}]}
+                        resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"模型 {m} 上游 HTTP {resp.status_code}：{resp.text[:300]}")
+                        try:
+                            data = resp.json()
+                        except Exception:
+                            raise RuntimeError(
+                                f"上游返回的不是 JSON（HTTP {resp.status_code}）：{resp.text[:200]}。"
+                                f"多半是 API 地址填错，当前请求的是 {base}/chat/completions，"
+                                "地址应形如 http://服务器:端口/v1")
+                        results.append((m, data["choices"][0]["message"]["content"]))
+                result = results[0][1] if len(results) == 1 else "\n\n".join(
+                    f"【{m}】\n{c}" for m, c in results)
                 set_task(task_id, status="review", result=result, error=None)
                 add_event(task_id, "completed", "模型返回，进入待验收")
                 add_message(task["channel_id"], "agent", agent["id"], agent["name"],
