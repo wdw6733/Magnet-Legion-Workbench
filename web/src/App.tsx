@@ -243,13 +243,9 @@ export default function App() {
               <button className="link-btn" onClick={async () => {
                 if (!window.confirm('清空常态清单（进行中的保留）？')) return;
                 await api.clearChecklist(); void loadAll();
-              }}>清空</button>
+              }}>清空</button><span style={{ margin: "0 4px" }} />
               <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
             </span>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
-            <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
           </div>
           {!fold.checklist && (<ChecklistPanel items={checklist} notify={notify} onChanged={() => void loadAll()}
             onDispatch={async (item) => {
@@ -258,6 +254,10 @@ export default function App() {
               await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
               notify('已下发为任务'); void loadAll();
             }} />)}
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
+            <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
+          </div>
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
