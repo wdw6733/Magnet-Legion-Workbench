@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS tasks(
   attempts INTEGER DEFAULT 0, attempted TEXT DEFAULT '[]',
   artifacts TEXT DEFAULT '[]', created_at TEXT, updated_at TEXT,
   claimed_at TEXT, last_heartbeat TEXT, finished_at TEXT);
+CREATE TABLE IF NOT EXISTS checklist(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, note TEXT DEFAULT '',
+  status TEXT DEFAULT 'todo', source TEXT DEFAULT '', sort INTEGER DEFAULT 0,
+  created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS task_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
   kind TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT);
@@ -292,6 +296,18 @@ class ModelsIn(BaseModel):
     base_url: str
     api_key: str = ""
     agent_id: Optional[int] = None
+
+class ChecklistIn(BaseModel):
+    title: str
+    note: str = ""
+    status: str = "todo"
+    source: str = ""
+
+class ImportIn(BaseModel):
+    text: str
+    target: str = "checklist"  # checklist | tasks
+    channel_id: Optional[int] = None
+    source: str = "导入"
 
 class MessageIn(BaseModel):
     body: str = ""
@@ -1270,6 +1286,87 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         online = db.one("SELECT COUNT(*) c FROM agents WHERE enabled=1 AND health='online'")["c"]
         running = db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"]
         return {"ok": True, "version": __version__, "agents_online": online, "tasks_running": running}
+
+    # ---------- 常态化任务清单 ----------
+    @app.get("/api/checklist", dependencies=[Depends(require_auth)])
+    def list_checklist():
+        return db.q("SELECT * FROM checklist ORDER BY CASE status WHEN 'doing' THEN 0 WHEN 'todo' THEN 1 ELSE 2 END, sort, id")
+
+    @app.post("/api/checklist", dependencies=[Depends(require_auth)])
+    def create_checklist(body: ChecklistIn):
+        if not body.title.strip():
+            raise HTTPException(400, "标题不能为空")
+        cid = db.x("INSERT INTO checklist(title,note,status,source,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                   (body.title.strip(), body.note, body.status, body.source, now_iso(), now_iso()))
+        publish("checklist.updated", {"id": cid})
+        return db.one("SELECT * FROM checklist WHERE id=?", (cid,))
+
+    @app.patch("/api/checklist/{cid}", dependencies=[Depends(require_auth)])
+    def update_checklist(cid: int, body: ChecklistIn):
+        if not db.one("SELECT id FROM checklist WHERE id=?", (cid,)):
+            raise HTTPException(404, "清单项不存在")
+        db.x("UPDATE checklist SET title=?,note=?,status=?,updated_at=? WHERE id=?",
+             (body.title, body.note, body.status, now_iso(), cid))
+        publish("checklist.updated", {"id": cid})
+        return db.one("SELECT * FROM checklist WHERE id=?", (cid,))
+
+    @app.delete("/api/checklist/{cid}", dependencies=[Depends(require_auth)])
+    def delete_checklist(cid: int):
+        db.x("DELETE FROM checklist WHERE id=?", (cid,))
+        publish("checklist.updated", {"id": cid})
+        return {"ok": True}
+
+    @app.post("/api/import", dependencies=[Depends(require_auth)])
+    def import_items(body: ImportIn, bg: BackgroundTasks):
+        """导入外部任务/回话：逐行解析（去掉列表符号/勾选框），进清单或直接建任务。"""
+        import re as _re
+        lines = []
+        text = body.text.strip()
+        # JSON 数组尝试
+        if text.startswith("["):
+            try:
+                arr = json.loads(text)
+                for it in arr:
+                    if isinstance(it, str):
+                        lines.append(it)
+                    elif isinstance(it, dict):
+                        lines.append(str(it.get("title") or it.get("name") or it.get("task") or ""))
+            except Exception:
+                pass
+        if not lines:
+            for raw in text.splitlines():
+                line = raw.strip()
+                line = _re.sub(r"^[-*+>]\s*", "", line)
+                line = _re.sub(r"^\[[ xX]\]\s*", "", line)
+                line = _re.sub(r"^\d+[.)、]\s*", "", line)
+                line = line.strip("`# ")
+                if line and len(line) > 1:
+                    lines.append(line[:300])
+        if not lines:
+            raise HTTPException(400, "没解析出任何条目")
+        created = 0
+        if body.target == "tasks":
+            cid = body.channel_id
+            if not cid:
+                row = db.one("SELECT id FROM channels ORDER BY id LIMIT 1")
+                cid = row["id"] if row else None
+            if not cid:
+                raise HTTPException(400, "没有可用频道")
+            for line in lines[:100]:
+                tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,"
+                           "needs_approval,attachments,auto_accept,created_at,updated_at)"
+                           " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (cid, line[:80], line, "[]", 1, "auto", "queued", 0, "[]", 0, now_iso(), now_iso()))
+                add_event(tid, "created", f"由{body.source}导入")
+                publish("task.created", pub_task(db, get_task(tid)))
+                created += 1
+        else:
+            for line in lines[:200]:
+                db.x("INSERT INTO checklist(title,note,status,source,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                     (line, "", "todo", body.source, now_iso(), now_iso()))
+                created += 1
+            publish("checklist.updated", {})
+        return {"ok": True, "created": created}
 
     @app.get("/api/stats", dependencies=[Depends(require_auth)])
     def stats():

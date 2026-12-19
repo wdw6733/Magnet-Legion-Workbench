@@ -63,6 +63,11 @@ export interface Artifact {
   path?: string;
 }
 
+export interface ChecklistItem {
+  id: number; title: string; note?: string; status: 'todo' | 'doing' | 'done';
+  source?: string; created_at?: string;
+}
+
 export interface Attachment { name: string; url: string; size?: number; mime?: string }
 
 export interface Task {
@@ -208,6 +213,13 @@ export const api = {
 
   feed: (channelId: number, limit = 100) =>
     request<FeedItem[]>(`/channels/${channelId}/feed?limit=${limit}`),
+  checklist: () => request<ChecklistItem[]>('/checklist'),
+  addChecklist: (title: string) => post<ChecklistItem>('/checklist', { title }),
+  updateChecklist: (id: number, body: Partial<ChecklistItem>) =>
+    request<ChecklistItem>(`/checklist/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteChecklist: (id: number) => request(`/checklist/${id}`, { method: 'DELETE' }),
+  importItems: (body: { text: string; target: string; channel_id?: number; source?: string }) =>
+    post<{ ok: boolean; created: number }>('/import', body),
   clearFeed: (channelId: number) =>
     request<{ ok: boolean; kept_running: number }>(`/channels/${channelId}/feed`, { method: 'DELETE' }),
   sendMessage: (channelId: number, body: string, attachments: Attachment[] = []) =>

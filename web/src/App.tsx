@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type Attachment, type Channel, type FeedItem, type Stats, type Task,
+  ApiError, type Agent, type Attachment, type ChecklistItem, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
 import { AgentManager, Avatar, ChannelManager, Modal, TaskCard, fmtTime, healthDot } from './components';
 
@@ -16,6 +16,8 @@ export default function App() {
   const [feed, setFeed] = useState<FeedItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [allTasks, setAllTasks] = useState<Task[]>([]);
+  const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
+  const [importOpen, setImportOpen] = useState(false);
   const [stats, setStats] = useState<Stats | null>(null);
   const [channelId, setChannelId] = useState<number | null>(null);
   const [sseOn, setSseOn] = useState(false);
@@ -43,14 +45,16 @@ export default function App() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [chs, ags, st, tasks] = await Promise.all([
+    const [chs, ags, st, tasks, cl] = await Promise.all([
       api.channels(), api.agents(), api.stats().catch(() => null), api.tasks().catch(() => [] as Task[]),
+      api.checklist().catch(() => [] as ChecklistItem[]),
     ]);
     chs.sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id - b.id);
     setChannels(chs);
     setAgents(ags);
     if (st) setStats(st);
     setAllTasks(tasks);
+    setChecklist(cl);
     const cur = channelIdRef.current;
     const next = cur != null && chs.some((c) => c.id === cur) ? cur : chs[0]?.id ?? null;
     setChannelId(next);
@@ -220,6 +224,18 @@ export default function App() {
             })}
             {agents.length === 0 && <div className="empty-hint">还没有成员，点「智能体管理」接入。</div>}
           </div>
+
+          <div className="side-section-title">
+            📌 常态清单（{checklist.filter((c) => c.status !== 'done').length} 待办）
+            <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
+          </div>
+          <ChecklistPanel items={checklist} notify={notify} onChanged={() => void loadAll()}
+            onDispatch={async (item) => {
+              if (!channel) return notify('先选频道', true);
+              await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title, assign_mode: 'auto' });
+              await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
+              notify('已下发为任务'); void loadAll();
+            }} />
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
@@ -306,6 +322,10 @@ export default function App() {
           }}
         />
       )}
+      {importOpen && (
+        <ImportModal channels={channels} channelId={channelId} notify={notify}
+          onClose={() => setImportOpen(false)} onDone={() => { setImportOpen(false); void loadAll(); }} />
+      )}
       {toast && <div className={`toast ${toast.err ? 'toast-err' : ''}`}>{toast.msg}</div>}
     </div>
   );
@@ -346,6 +366,94 @@ function TaskBoard({ tasks, channels, agents, onJump, onChanged, notify }: {
         );
       })}
     </div>
+  );
+}
+
+
+function ChecklistPanel({ items, notify, onChanged, onDispatch }: {
+  items: ChecklistItem[]; notify: (m: string, e?: boolean) => void;
+  onChanged: () => void; onDispatch: (i: ChecklistItem) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState('');
+  async function add() {
+    if (!draft.trim()) return;
+    try { await api.addChecklist(draft.trim()); setDraft(''); onChanged(); }
+    catch (e) { notify(e instanceof Error ? e.message : '添加失败', true); }
+  }
+  return (
+    <div className="checklist">
+      {items.map((i) => (
+        <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''}`}>
+          <input type="checkbox" checked={i.status === 'done'}
+            onChange={async (e) => { await api.updateChecklist(i.id, { title: i.title, status: e.target.checked ? 'done' : 'todo' }); onChanged(); }} />
+          <span className="check-title" title={i.source ? `来源：${i.source}` : ''}>
+            {i.status === 'doing' ? '🔄 ' : ''}{i.title}
+          </span>
+          {i.status !== 'done' && <button className="link-btn" title="下发为任务" onClick={() => void onDispatch(i)}>下发</button>}
+          <button className="link-btn check-del" title="删除"
+            onClick={async () => { await api.deleteChecklist(i.id); onChanged(); }}>✕</button>
+        </div>
+      ))}
+      {items.length === 0 && <div className="empty-hint">暂无清单，手动加或点「导入」</div>}
+      <div className="check-add">
+        <input value={draft} placeholder="加一条常态任务…" onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') void add(); }} />
+        <button className="btn btn-sm" onClick={() => void add()}>加</button>
+      </div>
+    </div>
+  );
+}
+
+function ImportModal({ channels, channelId, notify, onClose, onDone }: {
+  channels: Channel[]; channelId: number | null;
+  notify: (m: string, e?: boolean) => void; onClose: () => void; onDone: () => void;
+}) {
+  const [text, setText] = useState('');
+  const [target, setTarget] = useState<'checklist' | 'tasks'>('checklist');
+  const [cid, setCid] = useState<number | undefined>(channelId ?? undefined);
+  const [busy, setBusy] = useState(false);
+  async function submit() {
+    if (!text.trim()) return notify('先粘贴内容或选文件', true);
+    setBusy(true);
+    try {
+      const r = await api.importItems({ text, target, channel_id: cid, source: '外部导入' });
+      notify(`已导入 ${r.created} 条到${target === 'tasks' ? '任务' : '常态清单'}`);
+      onDone();
+    } catch (e) { notify(e instanceof Error ? e.message : '导入失败', true); }
+    finally { setBusy(false); }
+  }
+  return (
+    <Modal title="导入任务 / 回话" onClose={onClose}>
+      <p className="modal-hint">把其他工具导出的任务清单、聊天回话粘贴进来（每行一条，列表符号会自动去掉；也支持 JSON 数组），或选 .md/.txt/.json 文件。</p>
+      <label>内容
+        <textarea rows={9} value={text} onChange={(e) => setText(e.target.value)}
+          placeholder={'- 修复登录 bug\n- [ ] 写周报\n1. 更新容器镜像'} />
+      </label>
+      <label className="btn btn-ghost btn-sm" style={{ alignSelf: 'flex-start' }}>
+        📁 选文件
+        <input type="file" accept=".md,.txt,.json,.csv" hidden
+          onChange={async (e) => { const f = e.target.files?.[0]; if (f) setText(await f.text()); }} />
+      </label>
+      <div className="form-row">
+        <label>导入到
+          <select value={target} onChange={(e) => setTarget(e.target.value as 'checklist' | 'tasks')}>
+            <option value="checklist">常态清单（先存着，逐条下发）</option>
+            <option value="tasks">直接建任务（自动认领）</option>
+          </select>
+        </label>
+        {target === 'tasks' && (
+          <label>频道
+            <select value={cid} onChange={(e) => setCid(Number(e.target.value))}>
+              {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </label>
+        )}
+      </div>
+      <div className="form-actions">
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => void submit()}>{busy ? '导入中…' : '导入'}</button>
+      </div>
+    </Modal>
   );
 }
 

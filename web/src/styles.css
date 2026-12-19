@@ -413,3 +413,13 @@ a { color: var(--accent); }
 .board-card-channel { font-size: 11.5px; color: var(--muted); margin-bottom: 3px; }
 .board .task-split { grid-template-columns: 1fr; }
 @media (max-width: 1400px) { .board { width: 460px; } }
+
+.checklist { padding: 2px 4px 10px; }
+.check-item { display: flex; gap: 7px; align-items: flex-start; padding: 5px 6px; border-radius: 7px; font-size: 13px; }
+.check-item:hover { background: rgba(255,255,255,0.04); }
+.check-title { flex: 1; word-break: break-word; line-height: 1.45; }
+.check-done .check-title { color: var(--muted); text-decoration: line-through; }
+.check-del { color: var(--muted); }
+.check-add { display: flex; gap: 6px; margin-top: 6px; }
+.check-add input { flex: 1; min-width: 0; }
+.modal-hint { color: var(--muted); font-size: 13px; line-height: 1.6; }
