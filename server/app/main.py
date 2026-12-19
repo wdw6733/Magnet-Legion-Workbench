@@ -195,6 +195,7 @@ def pub_agent(db: DB, r: dict) -> dict:
             "tags": jload(r["tags"], []), "enabled": bool(r["enabled"]), "health": r["health"],
             "concurrency": r["concurrency"], "running": running, "weight": r["weight"],
             "last_heartbeat": r["last_heartbeat"],
+            "has_api_key": bool(jload(r["config"], {}).get("api_key")),
             "config_public": pub_config(jload(r["config"], {}))}
 
 
@@ -261,6 +262,11 @@ class AgentPatch(BaseModel):
     enabled: Optional[bool] = None
     health: Optional[str] = None
     config: Optional[dict] = None
+
+class ModelsIn(BaseModel):
+    base_url: str
+    api_key: str = ""
+    agent_id: Optional[int] = None
 
 class MessageIn(BaseModel):
     body: str
@@ -493,7 +499,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     # ---------- execution adapters ----------
     def secret_for(config: dict) -> tuple[Optional[str], Optional[str]]:
-        """返回 (secret, error)。secret_ref 为空表示无密钥；引用了但环境变量缺失则报错。"""
+        """返回 (secret, error)。优先界面直填的 api_key，其次 secret_ref 环境变量。"""
+        direct = (config or {}).get("api_key") or ""
+        if direct:
+            return direct, None
         ref = (config or {}).get("secret_ref") or ""
         if not ref:
             return None, None
@@ -755,6 +764,35 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(404, "agent not found")
         db.x("DELETE FROM agents WHERE id=?", (aid,))
         return {"ok": True}
+
+    @app.post("/api/agents/models", dependencies=[Depends(require_auth)])
+    async def agent_models(body: ModelsIn):
+        """三段式配置：填地址+key 后自动拉取上游模型列表。"""
+        base = (body.base_url or "").strip().rstrip("/")
+        if not base:
+            raise HTTPException(400, "请先填 API 地址")
+        key = (body.api_key or "").strip()
+        if not key and body.agent_id is not None:
+            r = db.one("SELECT config FROM agents WHERE id=?", (body.agent_id,))
+            if r:
+                key, _ = secret_for(jload(r["config"], {}))
+                key = key or ""
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(f"{base}/models", headers=headers)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"连接上游失败：{str(e)[:200]}")
+        if resp.status_code >= 400:
+            raise HTTPException(502, f"上游 HTTP {resp.status_code}：{resp.text[:200]}")
+        try:
+            data = resp.json()
+            items = data.get("data") or data.get("models") or []
+            models = sorted({str(m.get("id") or m.get("name")) for m in items
+                             if isinstance(m, dict) and (m.get("id") or m.get("name"))})
+        except Exception:
+            raise HTTPException(502, "上游模型列表格式无法解析")
+        return {"models": models}
 
     @app.post("/api/agents/{aid}/token", dependencies=[Depends(require_auth)])
     def agent_token(aid: int):

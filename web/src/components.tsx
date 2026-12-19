@@ -251,11 +251,15 @@ interface AgentForm {
   concurrency: number;
   weight: number;
   config: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  hasApiKey: boolean;
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible,
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false,
 });
 
 export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
@@ -263,6 +267,8 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
   const [busy, setBusy] = useState(false);
   const [tokenShown, setTokenShown] = useState<{ agent: string; token: string } | null>(null);
   const [pingResult, setPingResult] = useState<Record<number, string>>({});
+  const [models, setModels] = useState<string[]>([]);
+  const [modelsBusy, setModelsBusy] = useState(false);
 
   function startEdit(a: Agent) {
     setForm({
@@ -274,17 +280,29 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       concurrency: a.concurrency ?? 1,
       weight: a.weight ?? 1,
       config: JSON.stringify(a.config_public || {}, null, 2),
+      baseUrl: String(a.config_public?.base_url || ''),
+      apiKey: '',
+      model: String(a.config_public?.model || ''),
+      hasApiKey: !!a.has_api_key,
     });
+    setModels([]);
   }
 
   async function save() {
     if (!form) return;
     if (!form.name.trim()) return notify('请填智能体名称', true);
     let config: Record<string, unknown>;
-    try {
-      config = JSON.parse(form.config || '{}') as Record<string, unknown>;
-    } catch {
-      return notify('配置 JSON 格式不对，请检查', true);
+    if (form.adapter === 'openai_compatible') {
+      if (!form.baseUrl.trim()) return notify('请填 API 地址', true);
+      if (!form.model.trim()) return notify('请先获取并选择模型', true);
+      config = { base_url: form.baseUrl.trim().replace(/\/$/, ''), model: form.model.trim() };
+      if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
+    } else {
+      try {
+        config = JSON.parse(form.config || '{}') as Record<string, unknown>;
+      } catch {
+        return notify('配置 JSON 格式不对，请检查', true);
+      }
     }
     const payload = {
       name: form.name.trim(),
@@ -340,6 +358,27 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
     }
   }
 
+  async function fetchModels() {
+    if (!form) return;
+    if (!form.baseUrl.trim()) return notify('请先填 API 地址', true);
+    setModelsBusy(true);
+    try {
+      const r = await api.agentModels({
+        base_url: form.baseUrl.trim(), api_key: form.apiKey.trim(), agent_id: form.id,
+      });
+      setModels(r.models);
+      if (r.models.length === 0) notify('上游没返回模型，检查地址和 key', true);
+      else {
+        notify(`已获取 ${r.models.length} 个模型`);
+        if (!form.model && r.models.length > 0) setForm({ ...form, model: r.models[0] });
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '获取模型失败', true);
+    } finally {
+      setModelsBusy(false);
+    }
+  }
+
   async function ping(a: Agent) {
     setPingResult((m) => ({ ...m, [a.id]: '检测中…' }));
     try {
@@ -385,9 +424,35 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
               <label>并发上限<input type="number" min={1} value={form.concurrency} onChange={(e) => setForm({ ...form, concurrency: Number(e.target.value) })} /></label>
               <label>路由权重<input type="number" step="0.1" min={0} value={form.weight} onChange={(e) => setForm({ ...form, weight: Number(e.target.value) })} /></label>
             </div>
-            <label>配置 JSON（密钥只写 secret_ref 引用名，真实值放容器环境变量）
-              <textarea rows={6} spellCheck={false} value={form.config} onChange={(e) => setForm({ ...form, config: e.target.value })} />
-            </label>
+            {form.adapter === 'openai_compatible' ? (
+              <>
+                <label>API 地址
+                  <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://服务器地址:端口/v1" spellCheck={false} />
+                </label>
+                <label>API Key
+                  <input type="password" value={form.apiKey} onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
+                    placeholder={form.hasApiKey ? '已保存，留空不修改' : '粘贴上游 API Key'} autoComplete="off" spellCheck={false} />
+                </label>
+                <label>模型
+                  <div className="model-row">
+                    {models.length > 0 ? (
+                      <select value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })}>
+                        {models.map((m) => <option key={m} value={m}>{m}</option>)}
+                      </select>
+                    ) : (
+                      <input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder="点右侧自动获取，或手动填" spellCheck={false} />
+                    )}
+                    <button type="button" className="btn" disabled={modelsBusy} onClick={() => void fetchModels()}>
+                      {modelsBusy ? '获取中…' : '自动获取模型'}
+                    </button>
+                  </div>
+                </label>
+              </>
+            ) : (
+              <label>配置 JSON（密钥只写 secret_ref 引用名，真实值放容器环境变量）
+                <textarea rows={6} spellCheck={false} value={form.config} onChange={(e) => setForm({ ...form, config: e.target.value })} />
+              </label>
+            )}
             <div className="form-actions">
               <button className="btn" onClick={() => setForm(null)}>取消</button>
               <button className="btn btn-primary" disabled={busy} onClick={save}>{busy ? '保存中…' : '保存'}</button>

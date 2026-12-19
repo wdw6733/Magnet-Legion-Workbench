@@ -30,6 +30,7 @@ export interface Agent {
   weight?: number;
   last_heartbeat?: string | null;
   config_public?: Record<string, unknown>;
+  has_api_key?: boolean;
 }
 
 export type TaskStatus =
@@ -196,6 +197,8 @@ export const api = {
   deleteAgent: (id: number) => del<void>(`/agents/${id}`),
   agentToken: (id: number) => post<{ token: string }>(`/agents/${id}/token`),
   agentPing: (id: number) => post<{ ok: boolean; detail?: string }>(`/agents/${id}/ping`),
+  agentModels: (body: { base_url: string; api_key?: string; agent_id?: number }) =>
+    post<{ models: string[] }>('/agents/models', body),
 
   feed: (channelId: number, limit = 100) =>
     request<FeedItem[]>(`/channels/${channelId}/feed?limit=${limit}`),

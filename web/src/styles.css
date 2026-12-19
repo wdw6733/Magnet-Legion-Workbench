@@ -353,3 +353,7 @@ a { color: var(--accent); }
 .agent-admin-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
 .agent-admin { margin-bottom: 0; }
 @media (max-width: 560px) { .agent-admin-list { grid-template-columns: 1fr; } }
+
+.model-row { display: flex; gap: 8px; }
+.model-row select, .model-row input { flex: 1; min-width: 0; }
+.model-row .btn { white-space: nowrap; }

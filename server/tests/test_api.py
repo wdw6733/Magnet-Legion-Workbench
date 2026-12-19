@@ -190,3 +190,16 @@ def test_channel_custom_crud(client, auth):
     last = client.get("/api/channels", headers=auth).json()
     if len(last) == 1:
         assert client.delete(f"/api/channels/{last[0]['id']}", headers=auth).status_code == 400
+
+
+def test_agent_api_key_not_echoed(client, auth):
+    r = client.post("/api/agents", headers=auth, json={
+        "name": "三段式测试", "adapter": "openai_compatible", "role": "x", "tags": ["text"],
+        "config": {"base_url": "http://127.0.0.1:9/v1", "model": "m1", "api_key": "sk-test-secret"}})
+    assert r.status_code == 200, r.text
+    a = r.json()
+    assert a["has_api_key"] is True
+    assert "api_key" not in a["config_public"]
+    assert "sk-test-secret" not in r.text
+    listed = client.get("/api/agents", headers=auth).text
+    assert "sk-test-secret" not in listed
