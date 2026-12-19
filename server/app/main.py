@@ -579,7 +579,13 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     resp = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
                 if resp.status_code >= 400:
                     raise RuntimeError(f"上游 HTTP {resp.status_code}：{resp.text[:300]}")
-                data = resp.json()
+                try:
+                    data = resp.json()
+                except Exception:
+                    raise RuntimeError(
+                        f"上游返回的不是 JSON（HTTP {resp.status_code}）：{resp.text[:200]}。"
+                        f"多半是 API 地址填错，当前请求的是 {base}/chat/completions，"
+                        "地址应形如 http://服务器:端口/v1")
                 result = data["choices"][0]["message"]["content"]
                 set_task(task_id, status="review", result=result, error=None)
                 add_event(task_id, "completed", "模型返回，进入待验收")
