@@ -203,3 +203,16 @@ def test_agent_api_key_not_echoed(client, auth):
     assert "sk-test-secret" not in r.text
     listed = client.get("/api/agents", headers=auth).text
     assert "sk-test-secret" not in listed
+
+
+def test_typed_mention_assigns_named_agent(client, auth):
+    # 手打 @成员名（assign_mode=auto）也必须派给被 @ 的成员，不被别人抢单
+    cid = channel_id(client, auth, "总指挥")
+    mock = agent_by_name(client, auth, "Mock示例智能体")
+    client.patch(f"/api/agents/{mock['id']}", headers=auth, json={"enabled": True})
+    r = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "@Mock示例智能体 做个测试", "body": "x",
+        "tags": [], "assign_mode": "auto"})
+    assert r.status_code == 200, r.text
+    t = r.json()
+    assert t["assign_mode"] == "mention" and t["agent_id"] == mock["id"]

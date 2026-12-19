@@ -182,6 +182,8 @@ def pub_config(config: dict) -> dict:
     out = {}
     for k, v in (config or {}).items():
         lk = k.lower()
+        if lk == "secret_ref" and isinstance(v, str) and (v.startswith("sk-") or len(v) > 40):
+            continue
         if lk != "secret_ref" and any(s in lk for s in ("secret", "password", "token", "api_key", "apikey")):
             continue
         out[k] = v
@@ -506,6 +508,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         ref = (config or {}).get("secret_ref") or ""
         if not ref:
             return None, None
+        if ref.startswith("sk-") or len(ref) > 40:
+            return ref, None  # 误把真 key 填进 secret_ref：直接使用，绝不回显
         val = os.environ.get(ref)
         if not val:
             return None, f"缺少环境变量 {ref}（secret_ref 指向的密钥未配置）"
@@ -874,6 +878,14 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(400, "assign_mode must be auto|mention|broadcast")
         if body.assign_mode == "mention" and not body.agent_id:
             raise HTTPException(400, "mention 模式必须提供 agent_id")
+        if body.assign_mode == "auto" and not body.agent_id:
+            text = f"{body.title}\n{body.body}"
+            cands = [a for a in db.q("SELECT id,name FROM agents WHERE enabled=1")
+                     if f"@{a['name']}" in text]
+            if cands:
+                hit = max(cands, key=lambda a: len(a["name"]))
+                body.assign_mode = "mention"
+                body.agent_id = hit["id"]
         approval = needs_approval_check(body)
         tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
                    "needs_approval,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",

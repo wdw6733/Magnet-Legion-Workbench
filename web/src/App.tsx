@@ -379,14 +379,20 @@ function Composer({ channel, agents, notify, onSent }: {
         await api.sendMessage(channel.id, body);
       } else {
         const title = body.split('\n')[0].slice(0, 80);
+        // 手打 @成员名 也算指定，不依赖弹窗点选
+        const typed = agents
+          .filter((a) => a.enabled && body.includes(`@${a.name}`))
+          .sort((a, b) => b.name.length - a.name.length)[0];
+        const effMode = assignMode === 'auto' && typed ? 'mention' : assignMode;
+        const effAgent = effMode === 'mention' ? (mention || typed) : null;
         await api.createTask({
           channel_id: channel.id,
           title,
           body,
           tags: selectedTags,
           priority,
-          assign_mode: assignMode,
-          agent_id: assignMode === 'mention' ? mention?.id : undefined,
+          assign_mode: effMode,
+          agent_id: effAgent?.id,
           needs_approval: needsApproval,
         });
         if (assignMode === 'mention' && !mention) {
