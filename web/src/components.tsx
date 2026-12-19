@@ -2,7 +2,9 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { api, type Adapter, type Agent, type Channel, type Task, type TaskStatus } from './api';
 
 export const ADAPTER_LABEL: Record<Adapter, string> = {
-  openai_compatible: 'OpenAI兼容 API',
+  openai_compatible: 'OpenAI兼容 API（对话）',
+  openai_video: '视频生成 API',
+  openai_image: '生图 API',
   muse_relay: '智能体 中转站工人',
   launcher_bridge: 'PC 启动器拉取桥',
   webhook_service: 'Webhook 服务',
@@ -11,6 +13,8 @@ export const ADAPTER_LABEL: Record<Adapter, string> = {
 
 export const CONFIG_TEMPLATE: Record<Adapter, string> = {
   openai_compatible: '{\n  "base_url": "http://<服务器地址>:xxxx/v1",\n  "model": "example-model",\n  "secret_ref": "API_GATEWAY_KEY"\n}',
+  openai_video: '{}',
+  openai_image: '{}',
   muse_relay: '{\n  "relay_url": "http://<服务器地址>:<端口>",\n  "worker": "worker-1",\n  "scope": "video",\n  "secret_ref": "RELAY_LEADER_TOKEN"\n}',
   launcher_bridge: '{\n  "bridge_url": "http://<服务器地址>:<端口>",\n  "account": "account-1",\n  "secret_ref": "BRIDGE_TOKEN"\n}',
   webhook_service: '{\n  "webhook_url": "http://<服务器地址>:xxxx/hook",\n  "secret_ref": "WEBHOOK_SECRET"\n}',
@@ -136,28 +140,39 @@ export function TaskCard({ task, agents, onChanged, notify }: TaskCardProps) {
           <span key={t} className="tag-chip">{t}</span>
         ))}
       </div>
-      {task.body && task.body !== task.title && <div className="task-body">{task.body}</div>}
-      {task.error && <div className="task-error">⚠ {task.error}</div>}
+      <div className="task-split">
+        <div className="task-col">
+          <div className="task-col-title">📤 任务</div>
+          <div className="task-body">{task.body && task.body !== task.title ? task.body : task.title}</div>
+        </div>
+        <div className="task-col">
+          <div className="task-col-title">📥 回复 / 结果</div>
+          {task.error && <div className="task-error">⚠ {task.error}</div>}
+          {task.result ? <pre className="task-result">{task.result}</pre>
+            : !task.error && <div className="task-waiting">{['claimed', 'running'].includes(task.status) ? '执行中…' : '暂无结果'}</div>}
+          {task.artifacts && task.artifacts.length > 0 && (
+            <div className="task-artifacts">
+              {task.artifacts.map((a, i) => a.url && /\.mp4(\?|$)/i.test(a.url) ? (
+                <video key={i} className="task-media" src={a.url} controls preload="metadata" />
+              ) : a.url && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(a.url) ? (
+                <a key={i} href={a.url} target="_blank" rel="noreferrer"><img className="task-media" src={a.url} alt={a.name || '生成图片'} /></a>
+              ) : a.url ? (
+                <a key={i} href={a.url} target="_blank" rel="noreferrer">📎 {a.name || a.url}</a>
+              ) : (
+                <span key={i}>📎 {a.name || a.path || '成果文件'}</span>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
 
-      {(task.result || (task.events && task.events.length > 0) || (task.artifacts && task.artifacts.length > 0)) && (
+      {(task.events && task.events.length > 0) && (
         <>
           <button className="link-btn" onClick={() => setExpanded((v) => !v)}>
-            {expanded ? '收起结果与过程 ▲' : '展开结果与过程 ▼'}
+            {expanded ? '收起过程 ▲' : '展开过程 ▼'}
           </button>
           {expanded && (
             <div className="task-detail">
-              {task.result && <pre className="task-result">{task.result}</pre>}
-              {task.artifacts && task.artifacts.length > 0 && (
-                <div className="task-artifacts">
-                  {task.artifacts.map((a, i) =>
-                    a.url ? (
-                      <a key={i} href={a.url} target="_blank" rel="noreferrer">📎 {a.name || a.url}</a>
-                    ) : (
-                      <span key={i}>📎 {a.name || a.path || '成果文件'}</span>
-                    ),
-                  )}
-                </div>
-              )}
               {task.events && task.events.length > 0 && (
                 <ul className="task-events">
                   {task.events.map((ev, i) => (
@@ -262,11 +277,13 @@ interface AgentForm {
   apiKey: string;
   model: string;
   hasApiKey: boolean;
+  duration: number;
+  size: string;
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false,
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', hasApiKey: false, duration: 10, size: '16:9',
 });
 
 export function AgentManager({ agents, onClose, onChanged, notify }: AgentManagerProps) {
@@ -291,6 +308,8 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
       apiKey: '',
       model: String(a.config_public?.model || ''),
       hasApiKey: !!a.has_api_key,
+      duration: Number(a.config_public?.duration || 10),
+      size: String(a.config_public?.size || '16:9'),
     });
     setModels([]);
   }
@@ -299,10 +318,13 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
     if (!form) return;
     if (!form.name.trim()) return notify('请填智能体名称', true);
     let config: Record<string, unknown>;
-    if (form.adapter === 'openai_compatible') {
+    if (['openai_compatible', 'openai_video', 'openai_image'].includes(form.adapter)) {
       if (!form.baseUrl.trim()) return notify('请填 API 地址', true);
-      if (!form.model.trim()) return notify('请先获取并选择模型', true);
-      config = { base_url: form.baseUrl.trim().replace(/\/$/, ''), model: form.model.trim() };
+      if (form.adapter === 'openai_compatible' && !form.model.trim()) return notify('请先获取并选择模型', true);
+      config = { base_url: form.baseUrl.trim().replace(/\/$/, '') };
+      if (form.model.trim()) config.model = form.model.trim();
+      if (form.adapter === 'openai_video') { config.duration = Number(form.duration) || 10; config.size = form.size; }
+      if (form.adapter === 'openai_image') { config.size = form.size; }
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
     } else {
       try {
@@ -431,7 +453,7 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
               <label>并发上限<input type="number" min={1} value={form.concurrency} onChange={(e) => setForm({ ...form, concurrency: Number(e.target.value) })} /></label>
               <label>路由权重<input type="number" step="0.1" min={0} value={form.weight} onChange={(e) => setForm({ ...form, weight: Number(e.target.value) })} /></label>
             </div>
-            {form.adapter === 'openai_compatible' ? (
+            {['openai_compatible', 'openai_video', 'openai_image'].includes(form.adapter) ? (
               <>
                 <label>API 地址
                   <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://服务器地址:端口/v1" spellCheck={false} />
@@ -440,7 +462,19 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
                   <input type="password" value={form.apiKey} onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
                     placeholder={form.hasApiKey ? '已保存，留空不修改' : '粘贴上游 API Key'} autoComplete="off" spellCheck={false} />
                 </label>
-                <label>模型
+                {form.adapter !== 'openai_compatible' && (
+                  <div className="form-row">
+                    {form.adapter === 'openai_video' && (
+                      <label>时长（秒）<input type="number" min={1} max={60} value={form.duration} onChange={(e) => setForm({ ...form, duration: Number(e.target.value) })} /></label>
+                    )}
+                    <label>比例
+                      <select value={form.size} onChange={(e) => setForm({ ...form, size: e.target.value })}>
+                        {(form.adapter === 'openai_video' ? ['16:9', '9:16', '1:1'] : ['1:1', '16:9', '9:16', '4:3', '3:4']).map((x) => <option key={x} value={x}>{x}</option>)}
+                      </select>
+                    </label>
+                  </div>
+                )}
+                <label>模型{form.adapter !== 'openai_compatible' ? '（可空）' : ''}
                   <div className="model-row">
                     {models.length > 0 ? (
                       <select value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })}>

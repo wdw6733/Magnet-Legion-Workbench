@@ -364,3 +364,12 @@ a { color: var(--accent); }
 .agent-admin-actions, .channel-card-actions { max-width: 100%; }
 .agent-admin .btn-sm, .channel-card .btn-sm { padding: 5px 9px; font-size: 12.5px; }
 .agent-admin-info { min-width: 0; overflow-wrap: anywhere; }
+
+/* 任务卡分屏：左任务右回复 */
+.task-split { display: grid; grid-template-columns: 1fr 1.4fr; gap: 14px; margin-top: 10px; }
+.task-col { min-width: 0; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.task-col-title { font-size: 12px; color: var(--muted); font-weight: 700; margin-bottom: 6px; }
+.task-col .task-body, .task-col .task-error, .task-col .task-result { margin-top: 0; }
+.task-waiting { color: var(--muted); font-size: 13px; }
+.task-media { max-width: 100%; border-radius: 10px; display: block; }
+@media (max-width: 720px) { .task-split { grid-template-columns: 1fr; } }

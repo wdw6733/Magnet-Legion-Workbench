@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
 
-ADAPTERS = {"openai_compatible", "muse_relay", "launcher_bridge", "webhook_service", "mock"}
+ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "muse_relay", "launcher_bridge", "webhook_service", "mock"}
 # 红线关键词：命中进 pending_approval（对外发布/付款/删数据/明文凭据/危险命令）
 REDLINE_KEYWORDS = [
     "发布", "付款", "支付", "下单", "转账", "删除数据", "删数据", "清空数据库",
@@ -593,6 +593,80 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                             f"「{task['title']}」已完成，成果在任务卡里，请总领导验收。")
                 return
 
+            if adapter in ("openai_video", "openai_image"):
+                base = (config.get("base_url") or "").rstrip("/")
+                if not base:
+                    await block_task(get_task(task_id), f"{agent['name']} 配置缺失：base_url 未配置。")
+                    return
+                secret, err = secret_for(config)
+                if err:
+                    await block_task(get_task(task_id), f"{agent['name']} {err}。")
+                    return
+                headers = {"Content-Type": "application/json"}
+                if secret:
+                    headers["Authorization"] = f"Bearer {secret}"
+                prompt = (task["body"] or task["title"]).strip()
+                for a in db.q("SELECT name FROM agents"):
+                    prompt = prompt.replace(f"@{a['name']}", "").strip()
+                origin = base.split("/v1")[0] if "/v1" in base else base
+
+                def abs_url(u: str) -> str:
+                    return u if u.startswith("http") else origin + (u if u.startswith("/") else "/" + u)
+
+                async with httpx.AsyncClient(timeout=60) as client:
+                    if adapter == "openai_image":
+                        payload = {"prompt": prompt, "size": config.get("size") or "1:1",
+                                   "response_format": "url"}
+                        if config.get("model"):
+                            payload["model"] = config["model"]
+                        resp = await client.post(f"{base}/images/generations", json=payload, headers=headers)
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"生图上游 HTTP {resp.status_code}：{resp.text[:300]}")
+                        data = resp.json()
+                        item = (data.get("data") or [{}])[0]
+                        url = abs_url(item.get("url") or "")
+                        if not url:
+                            raise RuntimeError(f"生图上游没返回图片地址：{resp.text[:200]}")
+                        artifacts = [{"name": "生成图片", "url": url}]
+                        result = f"图片已生成：{url}"
+                    else:
+                        payload = {"prompt": prompt,
+                                   "duration": int(config.get("duration") or 5),
+                                   "size": config.get("size") or "16:9"}
+                        resp = await client.post(f"{base}/videos", json=payload, headers=headers)
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"生视频上游 HTTP {resp.status_code}：{resp.text[:300]}")
+                        created = resp.json()
+                        vid = created.get("id") or created.get("task_id")
+                        if not vid:
+                            raise RuntimeError(f"生视频上游没返回任务 id：{resp.text[:200]}")
+                        add_event(task_id, "progress", f"视频任务已提交（{vid}），生成中…")
+                        url = ""
+                        for _ in range(180):  # 最多等约 15 分钟
+                            await asyncio.sleep(5)
+                            set_task(task_id, last_heartbeat=now_iso())
+                            r2 = await client.get(f"{base}/videos/{vid}", headers=headers)
+                            if r2.status_code >= 400:
+                                continue
+                            st = r2.json()
+                            status = str(st.get("status") or "").lower()
+                            if status in ("succeeded", "success", "completed", "done"):
+                                res = st.get("result") or {}
+                                url = abs_url(res.get("url") or st.get("url") or "")
+                                break
+                            if status in ("failed", "error", "cancelled"):
+                                raise RuntimeError(f"视频生成失败：{str(st)[:300]}")
+                        if not url:
+                            raise RuntimeError("视频生成超时（15 分钟未完成）")
+                        artifacts = [{"name": "生成视频", "url": url}]
+                        result = f"视频已生成：{url}"
+                set_task(task_id, status="review", result=result, error=None,
+                         artifacts=json.dumps(artifacts))
+                add_event(task_id, "completed", "媒体生成完成，进入待验收")
+                add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                            f"「{task['title']}」已生成，成果在任务卡里，请总领导验收。")
+                return
+
             # 入队式适配器：POST 到配置地址，成功后 running 等回调
             url_key = {"muse_relay": "relay_url", "launcher_bridge": "bridge_url",
                        "webhook_service": "webhook_url"}[adapter]
@@ -823,7 +897,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if adapter == "mock":
             ok, detail = True, "mock 适配器正常"
         else:
-            url_key = {"openai_compatible": "base_url", "muse_relay": "relay_url",
+            url_key = {"openai_compatible": "base_url", "openai_video": "base_url",
+                       "openai_image": "base_url", "muse_relay": "relay_url",
                        "launcher_bridge": "bridge_url", "webhook_service": "webhook_url"}[adapter]
             url = (config.get(url_key) or "").rstrip("/")
             if not url:
@@ -834,7 +909,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     detail = err
                 else:
                     headers = {"Authorization": f"Bearer {secret}"} if secret else {}
-                    probe = f"{url}/models" if adapter == "openai_compatible" else url
+                    probe = f"{url}/models" if adapter in ("openai_compatible", "openai_video", "openai_image") else url
                     try:
                         async with httpx.AsyncClient(timeout=10) as client:
                             resp = await client.get(probe, headers=headers)
