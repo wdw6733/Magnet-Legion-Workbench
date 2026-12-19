@@ -22,7 +22,9 @@ def channel_id(client, auth, name):
     for ch in client.get("/api/channels", headers=auth).json():
         if ch["name"] == name:
             return ch["id"]
-    raise AssertionError(name)
+    r = client.post("/api/channels", headers=auth, json={"name": name, "icon": "💬", "default_tags": []})
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
 
 
 def agent_by_name(client, auth, name):
@@ -42,9 +44,8 @@ def test_auth_flow(client, auth):
 
 def test_seed_channels_and_agents(client, auth):
     channels = client.get("/api/channels", headers=auth).json()
-    assert [c["name"] for c in channels] == [
-        "总指挥", "视频创作", "软件开发", "自媒体", "社区运营", "电商运营", "服务器运维"]
-    assert channels[1]["default_tags"] == ["video"]
+    # 频道由使用者自定义，空库只种子一个总指挥频道
+    assert [c["name"] for c in channels] == ["总指挥"]
 
     agents = client.get("/api/agents", headers=auth).json()
     names = {a["name"] for a in agents}
@@ -171,3 +172,21 @@ def test_message_and_no_eligible_queued(client, auth):
     assert task["status"] == "queued"
     feed = client.get(f"/api/channels/{cid}/feed", headers=auth).json()
     assert any("暂无合格成员" in i.get("body", "") for i in feed if i["kind"] == "message")
+
+
+def test_channel_custom_crud(client, auth):
+    r = client.post("/api/channels", headers=auth,
+                    json={"name": "我的频道", "icon": "🚀", "default_tags": ["video", "dev"]})
+    assert r.status_code == 200, r.text
+    ch = r.json()
+    assert ch["name"] == "我的频道" and ch["default_tags"] == ["video", "dev"]
+    r = client.patch(f"/api/channels/{ch['id']}", headers=auth,
+                     json={"name": "改名频道", "default_tags": ["ops"]})
+    assert r.status_code == 200 and r.json()["name"] == "改名频道"
+    assert client.delete(f"/api/channels/{ch['id']}", headers=auth).status_code == 200
+    names = [c["name"] for c in client.get("/api/channels", headers=auth).json()]
+    assert "改名频道" not in names
+    # 最后一个频道不许删
+    last = client.get("/api/channels", headers=auth).json()
+    if len(last) == 1:
+        assert client.delete(f"/api/channels/{last[0]['id']}", headers=auth).status_code == 400

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, type Adapter, type Agent, type Task, type TaskStatus } from './api';
+import { api, type Adapter, type Agent, type Channel, type Task, type TaskStatus } from './api';
 
 export const ADAPTER_LABEL: Record<Adapter, string> = {
   openai_compatible: 'OpenAI兼容 API',
@@ -443,5 +443,94 @@ export function AgentManager({ agents, onClose, onChanged, notify }: AgentManage
         </Modal>
       )}
     </div>
+  );
+}
+
+
+/* ---------------- 频道管理 ---------------- */
+
+interface ChannelManagerProps {
+  channels: Channel[];
+  onClose: () => void;
+  onChanged: () => void;
+  notify: (msg: string, isErr?: boolean) => void;
+}
+
+export function ChannelManager({ channels, onClose, onChanged, notify }: ChannelManagerProps) {
+  const [form, setForm] = useState<{ id?: number; name: string; icon: string; tags: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function save() {
+    if (!form) return;
+    if (!form.name.trim()) return notify('请填频道名称', true);
+    const payload = {
+      name: form.name.trim(),
+      icon: form.icon.trim() || '💬',
+      default_tags: form.tags.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean),
+    };
+    setBusy(true);
+    try {
+      if (form.id != null) await api.updateChannel(form.id, payload);
+      else await api.createChannel(payload);
+      notify(form.id != null ? '频道已更新' : '频道已创建');
+      setForm(null);
+      onChanged();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '保存失败', true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(c: Channel) {
+    if (!window.confirm(`删除频道「${c.name}」？频道内消息一并删除，未结束任务的频道删不掉。`)) return;
+    try {
+      await api.deleteChannel(c.id);
+      notify(`已删除频道 ${c.name}`);
+      onChanged();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '删除失败', true);
+    }
+  }
+
+  return (
+    <Modal title="频道管理" onClose={onClose}>
+      <p className="modal-note">频道完全自定义：名称、图标、默认能力标签都由你定。频道默认标签会在该频道发任务时自动带上，帮智能体按能力认领。</p>
+      <div className="agent-admin-list">
+        {channels.map((c) => (
+          <div key={c.id} className="agent-admin">
+            <div className="agent-admin-main">
+              <span className="channel-icon">{c.icon || '💬'}</span>
+              <div>
+                <div className="member-name">{c.name}</div>
+                <div className="tag-row">
+                  {(c.default_tags || []).map((t) => <span key={t} className="tag-chip">{t}</span>)}
+                  {(c.default_tags || []).length === 0 && <span className="member-role">无默认标签</span>}
+                </div>
+              </div>
+            </div>
+            <div className="agent-admin-actions">
+              <button className="btn btn-sm" onClick={() => setForm({ id: c.id, name: c.name, icon: c.icon || '', tags: (c.default_tags || []).join(', ') })}>编辑</button>
+              <button className="btn btn-sm btn-ghost-danger" onClick={() => void remove(c)}>删除</button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {form ? (
+        <div className="agent-form">
+          <div className="form-row">
+            <label>图标<input value={form.icon} onChange={(e) => setForm({ ...form, icon: e.target.value })} placeholder="🎬" maxLength={4} /></label>
+            <label>频道名称<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="比如：视频创作" /></label>
+          </div>
+          <label>默认能力标签（逗号分隔，可空）<input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="video, writing" /></label>
+          <div className="form-actions">
+            <button className="btn btn-primary" disabled={busy} onClick={() => void save()}>{form.id != null ? '保存修改' : '创建频道'}</button>
+            <button className="btn" onClick={() => setForm(null)}>取消</button>
+          </div>
+        </div>
+      ) : (
+        <button className="btn btn-primary" onClick={() => setForm({ name: '', icon: '💬', tags: '' })}>＋ 新建频道</button>
+      )}
+    </Modal>
   );
 }

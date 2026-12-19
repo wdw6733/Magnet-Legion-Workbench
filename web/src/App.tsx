@@ -3,7 +3,7 @@ import {
   api, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
   ApiError, type Agent, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
-import { AgentManager, Avatar, Modal, TaskCard, fmtTime, healthDot } from './components';
+import { AgentManager, Avatar, ChannelManager, Modal, TaskCard, fmtTime, healthDot } from './components';
 
 type AuthState = 'checking' | 'setup' | 'login' | 'ready' | 'unreachable';
 
@@ -20,6 +20,7 @@ export default function App() {
   const [sseOn, setSseOn] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [agentMgrOpen, setAgentMgrOpen] = useState(false);
+  const [channelMgrOpen, setChannelMgrOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
@@ -166,7 +167,10 @@ export default function App() {
             <span>频道与成员</span>
             <button className="icon-btn" onClick={() => setSidebarOpen(false)}>✕</button>
           </div>
-          <div className="side-section-title">频道</div>
+          <div className="side-section-title">
+            频道（{channels.length}）
+            <button className="link-btn" onClick={() => setChannelMgrOpen(true)}>管理</button>
+          </div>
           <nav className="channel-list">
             {channels.map((c) => (
               <button
@@ -260,6 +264,9 @@ export default function App() {
         </section>
       </div>
 
+      {channelMgrOpen && (
+        <ChannelManager channels={channels} onClose={() => setChannelMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
+      )}
       {agentMgrOpen && (
         <AgentManager agents={agents} onClose={() => setAgentMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
       )}

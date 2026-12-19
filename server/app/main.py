@@ -131,14 +131,10 @@ def jload(v: Any, default: Any) -> Any:
 
 
 # ---------------------------------------------------------------- seeds
+# 频道完全由使用者自定义：空库只建一个总指挥频道起步，
+# 其余频道（名称/图标/默认能力标签）在界面「频道管理」里增删改。
 SEED_CHANNELS = [
     ("总指挥", "🎯", []),
-    ("视频创作", "🎬", ["video"]),
-    ("软件开发", "💻", ["dev", "code"]),
-    ("自媒体", "📣", ["media", "writing"]),
-    ("社区运营", "🛒", ["community", "ops"]),
-    ("电商运营", "🛍️", ["commerce", "ops"]),
-    ("服务器运维", "🖥️", ["ops", "server"]),
 ]
 
 
@@ -701,6 +697,14 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     def delete_channel(cid: int):
         if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):
             raise HTTPException(404, "channel not found")
+        if db.one("SELECT COUNT(*) n FROM channels")["n"] <= 1:
+            raise HTTPException(400, "至少保留一个频道")
+        active = db.one(
+            "SELECT COUNT(*) n FROM tasks WHERE channel_id=? AND status IN "
+            "('pending_approval','queued','claimed','running','review','blocked')", (cid,))["n"]
+        if active:
+            raise HTTPException(400, f"该频道还有 {active} 个未结束任务，先处理完再删")
+        db.x("DELETE FROM messages WHERE channel_id=?", (cid,))
         db.x("DELETE FROM channels WHERE id=?", (cid,))
         return {"ok": True}
 
