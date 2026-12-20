@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type Attachment, type ChecklistItem, type MemoryItem, type PlanItem, type Skill, type Channel, type FeedItem, type Stats, type Task,
+  ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type MemoryItem, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
-import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot } from './components';
+import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot, quotaText } from './components';
 
 type AuthState = 'checking' | 'setup' | 'login' | 'ready' | 'unreachable';
 
@@ -26,6 +26,9 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [perfOpen, setPerfOpen] = useState(false);
+  const [schedOpen, setSchedOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
   const [fold, setFold] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem('legion-fold') || '{}'); } catch { return {}; }
   });
@@ -315,6 +318,18 @@ export default function App() {
             <button className="fold-btn" onClick={() => { setMemoryOpen(true); setSidebarOpen(false); }}>🧠 公司记忆</button>
             <button className="link-btn" onClick={() => { setMemoryOpen(true); setSidebarOpen(false); }}>查看</button>
           </div>
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setPerfOpen(true); setSidebarOpen(false); }}>📊 绩效</button>
+            <button className="link-btn" onClick={() => { setPerfOpen(true); setSidebarOpen(false); }}>查看</button>
+          </div>
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setSchedOpen(true); setSidebarOpen(false); }}>⏰ 定时任务</button>
+            <button className="link-btn" onClick={() => { setSchedOpen(true); setSidebarOpen(false); }}>管理</button>
+          </div>
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setReportOpen(true); setSidebarOpen(false); }}>📰 每日战报</button>
+            <button className="link-btn" onClick={() => { setReportOpen(true); setSidebarOpen(false); }}>查看</button>
+          </div>
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
@@ -424,6 +439,17 @@ export default function App() {
       {memoryOpen && (
         <MemoryModal channel={channel} channels={channels} notify={notify}
           onClose={() => setMemoryOpen(false)} />
+      )}
+      {perfOpen && (
+        <PerfModal notify={notify} onClose={() => setPerfOpen(false)} />
+      )}
+      {schedOpen && (
+        <ScheduleModal channels={channels} agents={agents} channelId={channelId}
+          notify={notify} onClose={() => setSchedOpen(false)}
+          onChanged={() => void loadAll()} />
+      )}
+      {reportOpen && (
+        <ReportModal notify={notify} onClose={() => setReportOpen(false)} />
       )}
       {importOpen && (
         <ImportModal channels={channels} channelId={channelId} notify={notify}
@@ -878,6 +904,270 @@ function MemoryModal({ channel, channels, notify, onClose }: {
       </div>
       <div className="form-actions">
         <button className="btn" onClick={onClose}>关闭</button>
+      </div>
+    </Modal>
+  );
+}
+
+/* ---------------- 绩效 / 额度 ---------------- */
+
+function PerfModal({ notify, onClose }: {
+  notify: (m: string, e?: boolean) => void; onClose: () => void;
+}) {
+  const [rows, setRows] = useState<AgentStat[]>([]);
+  const [quotaRaw, setQuotaRaw] = useState<string>('');
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    (async () => {
+      try {
+        const r = await api.agentStats();
+        setRows(r.agents);
+        if (r.quota_raw?.workers && Object.keys(r.quota_raw.workers).length) {
+          setQuotaRaw(Object.entries(r.quota_raw.workers)
+            .map(([k, v]) => `${k}：${quotaText(v as AgentStat['quota'])}`).join('\n'));
+        }
+      } catch (e) { notify(e instanceof Error ? e.message : '加载绩效失败', true); }
+      finally { setLoading(false); }
+    })();
+  }, [notify]);
+  return (
+    <Modal title="📊 绩效 / 额度" onClose={onClose} wide>
+      <p className="modal-hint">今日/本周完成按完成时间算（本周一至今）；成功率 = 完成 ÷（完成+失败+阻塞）；额度来自服务器 worker-quota.json，按成员名/工人名匹配。</p>
+      {loading ? <div className="empty-hint">加载中…</div> : (
+        <div className="opc-table-wrap">
+          <table className="opc-table">
+            <thead><tr><th>成员</th><th>今日完成</th><th>本周完成</th><th>成功率</th><th>在手</th><th>额度</th></tr></thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.agent_id} className={r.enabled ? '' : 'opc-row-off'}>
+                  <td>{r.name}{r.enabled ? '' : '（停用）'}</td>
+                  <td>{r.today_done}</td>
+                  <td>{r.week_done}</td>
+                  <td>{r.success_rate == null ? '—' : `${Math.round(r.success_rate * 100)}%`}</td>
+                  <td>{r.in_hand}</td>
+                  <td>{quotaText(r.quota)}</td>
+                </tr>
+              ))}
+              {rows.length === 0 && <tr><td colSpan={6}>暂无成员</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {quotaRaw && (
+        <div className="opc-quota-raw">
+          <div className="check-detail-sec-title">未匹配到成员的额度（原样摘要）</div>
+          <pre>{quotaRaw}</pre>
+        </div>
+      )}
+      <div className="form-actions"><button className="btn" onClick={onClose}>关闭</button></div>
+    </Modal>
+  );
+}
+
+/* ---------------- 定时 / 周期任务 ---------------- */
+
+const WEEKDAY_LABEL = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+function scheduleWhen(s: Schedule): string {
+  if (s.cron_kind === 'once') return `一次 · ${s.run_at ? fmtTime(s.run_at) : ''}`;
+  if (s.cron_kind === 'daily') return `每天 ${s.time_of_day || ''}`;
+  return `每${WEEKDAY_LABEL[s.weekday ?? 0] || ''} ${s.time_of_day || ''}`;
+}
+
+function ScheduleModal({ channels, agents, channelId, notify, onClose, onChanged }: {
+  channels: Channel[]; agents: Agent[]; channelId: number | null;
+  notify: (m: string, e?: boolean) => void; onClose: () => void; onChanged: () => void;
+}) {
+  const [list, setList] = useState<Schedule[]>([]);
+  const [title, setTitle] = useState('');
+  const [body, setBody] = useState('');
+  const [cid, setCid] = useState<number>(channelId ?? channels[0]?.id ?? 0);
+  const [agentId, setAgentId] = useState(0);
+  const [kind, setKind] = useState<'once' | 'daily' | 'weekly'>('daily');
+  const [runAt, setRunAt] = useState('');
+  const [timeOfDay, setTimeOfDay] = useState('09:00');
+  const [weekday, setWeekday] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try { setList(await api.schedules()); }
+    catch (e) { notify(e instanceof Error ? e.message : '加载定时任务失败', true); }
+  }, [notify]);
+  useEffect(() => { void load(); }, [load]);
+
+  async function create() {
+    if (!title.trim()) return notify('先填标题', true);
+    if (!cid) return notify('先选频道', true);
+    if (kind === 'once' && !runAt) return notify('选触发时间', true);
+    setBusy(true);
+    try {
+      await api.createSchedule({
+        title: title.trim(), body: body.trim(), channel_id: cid,
+        agent_id: agentId || null, cron_kind: kind,
+        run_at: kind === 'once' ? runAt : null,
+        time_of_day: kind === 'once' ? null : timeOfDay,
+        weekday: kind === 'weekly' ? weekday : null,
+      });
+      setTitle(''); setBody('');
+      notify('定时任务已建，到点自动建卡派发');
+      void load(); onChanged();
+    } catch (e) { notify(e instanceof Error ? e.message : '创建失败', true); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <Modal title="⏰ 定时任务" onClose={onClose} wide>
+      <p className="modal-hint">到点自动在所选频道建卡派发：选了成员就指定派发，不选自动认领。错过的时间只补跑一次。</p>
+      <div className="opc-form">
+        <div className="opc-items">
+          {list.length === 0 && <div className="empty-hint">暂无定时任务，在下方新建。</div>}
+          {list.map((s) => (
+            <div key={s.id} className={`opc-item ${s.enabled ? '' : 'opc-row-off'}`}>
+              <div className="opc-item-head">
+                <span className="opc-memory-title">{s.title}</span>
+                <span className="tag-chip">{scheduleWhen(s)}</span>
+                <span className="tag-chip">{s.channel_name || `频道${s.channel_id}`}</span>
+                <span className="tag-chip">{s.agent_name || '自动认领'}</span>
+                <button className="btn btn-sm" onClick={async () => {
+                  try {
+                    await api.updateSchedule(s.id, { enabled: !s.enabled });
+                    notify(s.enabled ? '已停用' : '已启用'); void load();
+                  } catch (e) { notify(e instanceof Error ? e.message : '操作失败', true); }
+                }}>{s.enabled ? '停用' : '启用'}</button>
+                <button className="btn btn-sm btn-ghost-danger" onClick={async () => {
+                  if (!window.confirm(`删除定时任务「${s.title}」？`)) return;
+                  try { await api.deleteSchedule(s.id); notify('已删除'); void load(); }
+                  catch (e) { notify(e instanceof Error ? e.message : '删除失败', true); }
+                }}>删除</button>
+              </div>
+              <div className="opc-memory-body">
+                {s.body ? `${s.body}\n` : ''}
+                {s.next_run_at ? `下次：${fmtTime(s.next_run_at)}` : '无下次（已停用/已触发）'}
+                {s.last_run_at ? ` · 上次：${fmtTime(s.last_run_at)}` : ''}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="opc-add-memory">
+          <div className="check-detail-sec-title">新建定时任务</div>
+          <input value={title} placeholder="标题，如：每日巡检" onChange={(e) => setTitle(e.target.value)} />
+          <textarea rows={2} value={body} placeholder="正文：到点派发的任务内容"
+            onChange={(e) => setBody(e.target.value)} />
+          <div className="form-row">
+            <label>频道
+              <select value={cid} onChange={(e) => setCid(Number(e.target.value))}>
+                {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </label>
+            <label>成员
+              <select value={agentId} onChange={(e) => setAgentId(Number(e.target.value))}>
+                <option value={0}>自动认领</option>
+                {agents.filter((a) => a.enabled).map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>
+            </label>
+            <label>类型
+              <select value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}>
+                <option value="once">一次</option>
+                <option value="daily">每天</option>
+                <option value="weekly">每周</option>
+              </select>
+            </label>
+            {kind === 'once' && (
+              <label>触发时间
+                <input type="datetime-local" value={runAt} onChange={(e) => setRunAt(e.target.value)} />
+              </label>
+            )}
+            {kind === 'weekly' && (
+              <label>星期
+                <select value={weekday} onChange={(e) => setWeekday(Number(e.target.value))}>
+                  {WEEKDAY_LABEL.map((w, i) => <option key={w} value={i}>{w}</option>)}
+                </select>
+              </label>
+            )}
+            {kind !== 'once' && (
+              <label>时间
+                <input type="time" value={timeOfDay} onChange={(e) => setTimeOfDay(e.target.value)} />
+              </label>
+            )}
+          </div>
+          <div className="form-row opc-add-row">
+            <span />
+            <button className="btn btn-primary" disabled={busy} onClick={() => void create()}>
+              {busy ? '创建中…' : '＋ 新建'}
+            </button>
+          </div>
+        </div>
+      </div>
+      <div className="form-actions"><button className="btn" onClick={onClose}>关闭</button></div>
+    </Modal>
+  );
+}
+
+/* ---------------- 每日战报 ---------------- */
+
+function ReportModal({ notify, onClose }: {
+  notify: (m: string, e?: boolean) => void; onClose: () => void;
+}) {
+  const [report, setReport] = useState<DailyReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    (async () => {
+      try { setReport(await api.dailyReport()); }
+      catch (e) { notify(e instanceof Error ? e.message : '加载战报失败', true); }
+      finally { setLoading(false); }
+    })();
+  }, [notify]);
+
+  async function copy() {
+    if (!report) return;
+    try {
+      await navigator.clipboard.writeText(report.text);
+      notify('战报已复制');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = report.text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      notify('战报已复制');
+    }
+  }
+
+  const sec = (title: string, items: string[]) => (
+    <div className="check-detail-sec">
+      <div className="check-detail-sec-title">{title}</div>
+      <div className="check-detail-sec-body">
+        {items.length ? items.map((x, i) => <div key={i}>- {x}</div>) : <div>- 无</div>}
+      </div>
+    </div>
+  );
+
+  return (
+    <Modal title="📰 每日战报" onClose={onClose} wide>
+      {loading && <div className="empty-hint">加载中…</div>}
+      {!loading && report && (
+        <div className="opc-form">
+          <p className="modal-hint">{report.date} 战报：昨日（{report.yesterday.date}）完成 {report.yesterday.count} 条。</p>
+          {sec(`昨日完成 ${report.yesterday.count}`,
+            report.yesterday.tasks.map((t) => `#${t.id} ${t.title}${t.agent_name ? `（${t.agent_name}）` : ''}`))}
+          {sec(`阻塞 ${report.blocked.length}`,
+            report.blocked.map((t) => `#${t.id} ${t.title}${t.error ? `：${t.error}` : ''}`))}
+          {sec(`今日待办 ${report.today_todo.count}`, [
+            ...report.today_todo.checklist.map((c) => `📌 ${c.title}`),
+            ...report.today_todo.queued.map((t) => `🕐 #${t.id} ${t.title}`),
+          ])}
+          {sec(`待审批 ${report.pending_approval.length}`,
+            report.pending_approval.map((t) => `#${t.id} ${t.title}`))}
+        </div>
+      )}
+      <div className="form-actions">
+        <button className="btn" onClick={onClose}>关闭</button>
+        <button className="btn btn-primary" disabled={!report} onClick={() => void copy()}>
+          📋 一键复制文本
+        </button>
       </div>
     </Modal>
   );

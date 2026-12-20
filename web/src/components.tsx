@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, fileUrl, type Adapter, type Agent, type Skill, type Attachment, type Channel, type Task, type TaskStatus } from './api';
+import { api, fileUrl, type Adapter, type Agent, type AgentStat, type Skill, type Attachment, type Channel, type Task, type TaskStatus } from './api';
 
 export const ADAPTER_LABEL: Record<Adapter, string> = {
   openai_compatible: 'OpenAI兼容 API（对话）',
@@ -73,6 +73,20 @@ export function fmtTime(iso?: string | null): string {
   const sameDay = d.toDateString() === now.toDateString();
   const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
   return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+
+export function quotaText(q: AgentStat['quota']): string {
+  if (q == null) return '—';
+  if (typeof q !== 'object') return String(q);
+  const parts: string[] = [];
+  if (q.quota_weekly != null) parts.push(`周 ${String(q.quota_weekly)}`);
+  if (q.quota_extra != null) parts.push(`永久 ${String(q.quota_extra)}`);
+  if (parts.length) return parts.join(' · ');
+  const rest = Object.entries(q)
+    .filter(([k]) => !['last_seen', 'enabled'].includes(k))
+    .slice(0, 3).map(([k, v]) => `${k} ${String(v)}`);
+  return rest.length ? rest.join(' · ') : '—';
 }
 
 export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
@@ -307,6 +321,14 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
   const [pingResult, setPingResult] = useState<Record<number, string>>({});
   const [models, setModels] = useState<string[]>([]);
   const [modelsBusy, setModelsBusy] = useState(false);
+  const [perf, setPerf] = useState<Record<number, AgentStat>>({});
+  useEffect(() => {
+    let alive = true;
+    api.agentStats()
+      .then((r) => { if (alive) setPerf(Object.fromEntries(r.agents.map((x) => [x.agent_id, x]))); })
+      .catch(() => { /* 绩效加载失败不挡管理 */ });
+    return () => { alive = false; };
+  }, [agents]);
 
   function startEdit(a: Agent) {
     setForm({
@@ -629,6 +651,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
         <div className="agent-admin-list">
           {agents.map((a) => {
             const dot = healthDot(a);
+            const pf = perf[a.id];
             return (
               <div key={a.id} className={`agent-admin ${a.enabled ? '' : 'agent-disabled'}`}>
                 <div className="agent-admin-main">
@@ -642,6 +665,12 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                       {a.role || '未填角色'} · 运行中 {a.running ?? 0}/{a.concurrency ?? 1}
                       {a.last_heartbeat ? ` · 心跳 ${fmtTime(a.last_heartbeat)}` : ''}
                     </div>
+                    {pf && (
+                      <div className="agent-perf">
+                        📊 今日完成 {pf.today_done} · 本周 {pf.week_done} · 成功率 {pf.success_rate == null ? '—' : `${Math.round(pf.success_rate * 100)}%`} · 在手 {pf.in_hand}
+                        {pf.quota != null ? ` · 额度 ${quotaText(pf.quota)}` : ''}
+                      </div>
+                    )}
                     <div className="tag-row">{(a.tags || []).map((t) => <span key={t} className="tag-chip">{t}</span>)}</div>
                     {pingResult[a.id] && <div className="ping-result">{pingResult[a.id]}</div>}
                   </div>

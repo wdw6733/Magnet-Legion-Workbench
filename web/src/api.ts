@@ -135,6 +135,45 @@ export interface Stats {
   agents?: Agent[];
 }
 
+export interface AgentStat {
+  agent_id: number; id: number; name: string; adapter?: string; enabled?: boolean;
+  today_done: number; week_done: number; done: number; failed: number; blocked: number;
+  success_rate: number | null; in_hand: number; running: number;
+  quota?: Record<string, unknown> | number | string | null; quota_key?: string | null;
+}
+
+export interface AgentStatsResp {
+  date: string; week_start: string; agents: AgentStat[];
+  quota_raw?: { workers?: Record<string, unknown>; updated_at?: unknown; load?: unknown } | null;
+}
+
+export interface Schedule {
+  id: number; title: string; body?: string;
+  channel_id: number; channel_name?: string | null;
+  agent_id?: number | null; agent_name?: string | null;
+  cron_kind: 'once' | 'daily' | 'weekly';
+  run_at?: string | null; time_of_day?: string | null; weekday?: number | null;
+  enabled: boolean; last_run_at?: string | null; next_run_at?: string | null;
+  created_at?: string; updated_at?: string;
+}
+
+export interface ReportTask {
+  id: number; title: string; status?: string; agent_name?: string | null;
+  error?: string | null; finished_at?: string | null;
+}
+
+export interface DailyReport {
+  date: string;
+  yesterday: { date: string; count: number; tasks: ReportTask[] };
+  blocked: ReportTask[];
+  today_todo: {
+    checklist: { id: number; title: string; channel_id?: number | null }[];
+    queued: ReportTask[]; count: number;
+  };
+  pending_approval: ReportTask[];
+  text: string;
+}
+
 const TOKEN_KEY = 'mlw_token';
 const SERVER_KEY = 'server_url';
 
@@ -309,6 +348,24 @@ export const api = {
   createMemory: (body: { title: string; content?: string; channel_id?: number | null }) =>
     post<MemoryItem>('/memories', body),
   deleteMemory: (id: number) => del<{ ok: boolean }>(`/memories/${id}`),
+
+  // 绩效/额度
+  agentStats: () => request<AgentStatsResp>('/agents/stats'),
+
+  // 定时/周期任务
+  schedules: () => request<Schedule[]>('/schedules'),
+  createSchedule: (body: {
+    title: string; body?: string; channel_id: number; agent_id?: number | null;
+    cron_kind: 'once' | 'daily' | 'weekly'; run_at?: string | null;
+    time_of_day?: string | null; weekday?: number | null; enabled?: boolean;
+  }) => post<Schedule>('/schedules', body),
+  updateSchedule: (id: number, body: Partial<Schedule>) =>
+    patch<Schedule>(`/schedules/${id}`, body),
+  deleteSchedule: (id: number) => del<{ ok: boolean }>(`/schedules/${id}`),
+
+  // 每日战报
+  dailyReport: (date?: string) =>
+    request<DailyReport>(`/report/daily${date ? `?date=${encodeURIComponent(date)}` : ''}`),
 };
 
 export interface SseHandlers {

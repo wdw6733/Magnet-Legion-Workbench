@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -193,6 +193,12 @@ CREATE TABLE IF NOT EXISTS task_events(
 CREATE TABLE IF NOT EXISTS memories(
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT DEFAULT '',
   source_task_id INTEGER, channel_id INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS schedules(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT DEFAULT '',
+  channel_id INTEGER NOT NULL, agent_id INTEGER,
+  cron_kind TEXT NOT NULL DEFAULT 'daily', run_at TEXT, time_of_day TEXT,
+  weekday INTEGER, enabled INTEGER DEFAULT 1,
+  last_run_at TEXT, next_run_at TEXT, created_at TEXT, updated_at TEXT);
 """
 
 
@@ -472,6 +478,250 @@ def parse_plan_text(text: str) -> list[dict]:
                           "assignee_hint": "", "acceptance": ""})
     return items[:20]
 
+# ---------------------------------------------------------------- OPC 第2批纯函数
+def workbench_tz():
+    """绩效/定时/战报的本地时区：环境变量 WORKBENCH_TZ，默认 Asia/Shanghai。"""
+    import zoneinfo
+    name = os.environ.get("WORKBENCH_TZ", "Asia/Shanghai")
+    try:
+        return zoneinfo.ZoneInfo(name)
+    except Exception:
+        return timezone.utc
+
+
+def parse_iso(value: Any, tz=None) -> Optional[datetime]:
+    """解析 ISO 时间；无时区按本地时区理解，带 Z/偏移按其本身。失败返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        s = str(value).strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz or workbench_tz())
+    return dt
+
+
+def _quota_summary(value: Any) -> Any:
+    """额度条目摘要：只留标量字段，剔除疑似密钥字段，避免把凭据带进响应。"""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            lk = str(k).lower()
+            if any(s in lk for s in ("secret", "password", "token", "api_key", "apikey", "cookie")):
+                continue
+            if isinstance(v, (int, float, bool)) or v is None:
+                out[k] = v
+            elif isinstance(v, str) and len(v) <= 80:
+                out[k] = v
+        return out
+    if isinstance(value, (int, float, bool, str)):
+        return value
+    return None
+
+
+def quota_entries(quota_data: Any) -> dict:
+    """把 worker-quota.json 归一成 {键: 摘要}。支持 {workers:{...}} 与平铺映射/列表。"""
+    if not isinstance(quota_data, dict):
+        return {}
+    raw = quota_data.get("workers") if isinstance(quota_data.get("workers"), dict) else quota_data
+    out = {}
+    for k, v in (raw or {}).items():
+        if k in ("load", "updated_at", "generated_at"):
+            continue
+        s = _quota_summary(v)
+        if s is not None:
+            out[str(k)] = s
+    return out
+
+
+def compute_agent_stats(agents: list[dict], tasks: list[dict], quota_data: Any = None,
+                        now: Optional[datetime] = None, tz=None) -> dict:
+    """每成员今日/本周完成、成功率、在手任务；额度按成员名/config.worker 匹配。"""
+    tz = tz or workbench_tz()
+    now = (now or datetime.now(tz)).astimezone(tz)
+    today = now.date()
+    week_start = today - timedelta(days=today.weekday())  # 本周一
+    entries = quota_entries(quota_data)
+    matched_keys: set[str] = set()
+    rows = []
+    for a in agents:
+        cfg = jload(a.get("config"), {})
+        mine = [t for t in tasks if t.get("agent_id") == a["id"]]
+        done = [t for t in mine if t.get("status") == "done"]
+        failed = sum(1 for t in mine if t.get("status") == "failed")
+        blocked = sum(1 for t in mine if t.get("status") == "blocked")
+        today_done = week_done = 0
+        for t in done:
+            dt = parse_iso(t.get("finished_at") or t.get("updated_at"), tz)
+            if dt is None:
+                continue
+            d = dt.astimezone(tz).date()
+            if d == today:
+                today_done += 1
+            if week_start <= d <= today:
+                week_done += 1
+        denom = len(done) + failed + blocked
+        in_hand = sum(1 for t in mine if t.get("status") in ("claimed", "running"))
+        # 额度匹配：成员名 / config.worker，与额度键相等或互相包含
+        cands = [str(a.get("name") or ""), str(cfg.get("worker") or "")]
+        quota, quota_key = None, None
+        for key, val in entries.items():
+            if any(c and (c == key or key in c or c in key) for c in cands):
+                quota, quota_key = val, key
+                matched_keys.add(key)
+                break
+        rows.append({
+            "agent_id": a["id"], "id": a["id"], "name": a.get("name"),
+            "adapter": a.get("adapter"), "enabled": bool(a.get("enabled")),
+            "today_done": today_done, "week_done": week_done,
+            "done": len(done), "failed": failed, "blocked": blocked,
+            "success_rate": round(len(done) / denom, 4) if denom else None,
+            "in_hand": in_hand, "running": in_hand,
+            "quota": quota, "quota_key": quota_key,
+        })
+    unmatched = {k: v for k, v in entries.items() if k not in matched_keys}
+    quota_raw = None
+    if unmatched:
+        quota_raw = {"workers": unmatched}
+        if isinstance(quota_data, dict):
+            for k in ("updated_at", "generated_at"):
+                if quota_data.get(k) is not None:
+                    quota_raw[k] = quota_data[k]
+            if isinstance(quota_data.get("load"), dict):
+                quota_raw["load"] = _quota_summary(quota_data["load"])
+    return {"date": today.isoformat(), "week_start": week_start.isoformat(),
+            "agents": rows, "quota_raw": quota_raw}
+
+
+def parse_time_of_day(value: Any) -> Optional[dtime]:
+    s = str(value or "").strip()
+    m = _re_mod.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
+    if not m:
+        return None
+    h, mi, sec = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    if h > 23 or mi > 59 or sec > 59:
+        return None
+    return dtime(h, mi, sec)
+
+
+def next_run_at(cron_kind: str, run_at: Any = None, time_of_day: Any = None,
+                weekday: Any = None, after: Optional[datetime] = None,
+                tz=None) -> Optional[datetime]:
+    """下一次触发时刻（带时区）。once 返回 run_at 本身（过期即到点补跑一次）；
+    daily/weekly 返回 after 之后最近一次；参数不合法返回 None。"""
+    tz = tz or workbench_tz()
+    after = (after or datetime.now(tz)).astimezone(tz)
+    if cron_kind == "once":
+        return parse_iso(run_at, tz)
+    tod = parse_time_of_day(time_of_day)
+    if tod is None:
+        return None
+    if cron_kind == "daily":
+        cand = datetime.combine(after.date(), tod, tzinfo=tz)
+        return cand if cand > after else cand + timedelta(days=1)
+    if cron_kind == "weekly":
+        try:
+            wd = int(weekday)
+        except (TypeError, ValueError):
+            return None
+        if not 0 <= wd <= 6:
+            return None
+        delta = (wd - after.weekday()) % 7
+        cand = datetime.combine(after.date() + timedelta(days=delta), tod, tzinfo=tz)
+        return cand if cand > after else cand + timedelta(days=7)
+    return None
+
+
+def schedule_due(sched: dict, now: Optional[datetime] = None, tz=None) -> bool:
+    """到点判定：启用且 next_run_at 已到。"""
+    if not sched.get("enabled"):
+        return False
+    nxt = parse_iso(sched.get("next_run_at"), tz)
+    if nxt is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=tz or workbench_tz())
+    return nxt <= now
+
+
+def build_daily_report(tasks: list[dict], checklist: list[dict],
+                       agent_names: Optional[dict] = None,
+                       ref_date: Optional[date] = None, tz=None) -> dict:
+    """每日战报：昨日完成、当前阻塞、今日待办（清单 todo + 排队任务）、待审批。"""
+    tz = tz or workbench_tz()
+    ref = ref_date or datetime.now(tz).date()
+    yesterday = ref - timedelta(days=1)
+    names = agent_names or {}
+
+    def brief(t: dict) -> dict:
+        return {"id": t["id"], "title": t.get("title"), "status": t.get("status"),
+                "channel_id": t.get("channel_id"), "agent_id": t.get("agent_id"),
+                "agent_name": names.get(t.get("agent_id")),
+                "error": t.get("error"),
+                "finished_at": t.get("finished_at") or t.get("updated_at"),
+                "created_at": t.get("created_at")}
+
+    done_yesterday = []
+    for t in tasks:
+        if t.get("status") != "done":
+            continue
+        dt = parse_iso(t.get("finished_at") or t.get("updated_at"), tz)
+        if dt and dt.astimezone(tz).date() == yesterday:
+            done_yesterday.append(brief(t))
+    done_yesterday.sort(key=lambda x: x["id"])
+    blocked = [brief(t) for t in tasks if t.get("status") == "blocked"]
+    queued = [brief(t) for t in tasks if t.get("status") == "queued"]
+    pending = [brief(t) for t in tasks if t.get("status") == "pending_approval"]
+    todo = [{"id": c["id"], "title": c.get("title"), "channel_id": c.get("channel_id"),
+             "status": c.get("status")} for c in checklist if c.get("status") == "todo"]
+
+    def lines(items: list[dict], empty: str, fmt) -> list[str]:
+        return [fmt(i) for i in items] or [f"- {empty}"]
+
+    text = "\n".join([
+        f"📰 每日战报（{ref.isoformat()}）",
+        f"【昨日完成 {len(done_yesterday)}】",
+        *lines(done_yesterday, "无", lambda i: f"- #{i['id']} {i['title']}"
+               + (f"（{i['agent_name']}）" if i["agent_name"] else "")),
+        f"【阻塞 {len(blocked)}】",
+        *lines(blocked, "无", lambda i: f"- #{i['id']} {i['title']}"
+               + (f"：{i['error']}" if i["error"] else "")),
+        f"【今日待办 {len(todo) + len(queued)}】",
+        *lines(todo, "清单无待办", lambda i: f"- 📌 {i['title']}"),
+        *lines(queued, "无排队任务", lambda i: f"- 🕐 #{i['id']} {i['title']}"),
+        f"【待审批 {len(pending)}】",
+        *lines(pending, "无", lambda i: f"- ⏳ #{i['id']} {i['title']}"),
+    ])
+    return {"date": ref.isoformat(),
+            "yesterday": {"date": yesterday.isoformat(),
+                          "count": len(done_yesterday), "tasks": done_yesterday},
+            "blocked": blocked,
+            "today_todo": {"checklist": todo, "queued": queued,
+                           "count": len(todo) + len(queued)},
+            "pending_approval": pending,
+            "text": text}
+
+
+def pub_schedule(r: dict, channel_name: Optional[str] = None,
+                 agent_name: Optional[str] = None) -> dict:
+    return {"id": r["id"], "title": r["title"], "body": r.get("body") or "",
+            "channel_id": r["channel_id"], "channel_name": channel_name,
+            "agent_id": r.get("agent_id"), "agent_name": agent_name,
+            "cron_kind": r["cron_kind"], "run_at": r.get("run_at"),
+            "time_of_day": r.get("time_of_day"), "weekday": r.get("weekday"),
+            "enabled": bool(r["enabled"]), "last_run_at": r.get("last_run_at"),
+            "next_run_at": r.get("next_run_at"),
+            "created_at": r.get("created_at"), "updated_at": r.get("updated_at")}
+
+
 def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     agent_name = None
     if r.get("agent_id"):
@@ -642,6 +892,30 @@ class PlanConfirmIn(BaseModel):
     goal: str = ""
     items: list[PlanItemIn] = Field(default_factory=list)
 
+class ScheduleIn(BaseModel):
+    title: str
+    body: str = ""
+    channel_id: int
+    agent_id: Optional[int] = None
+    cron_kind: str = "daily"  # once | daily | weekly
+    run_at: Optional[str] = None
+    time_of_day: Optional[str] = None
+    time: Optional[str] = None  # time_of_day 别名
+    weekday: Optional[int] = None  # 0=周一 … 6=周日
+    enabled: bool = True
+
+class SchedulePatch(BaseModel):
+    title: Optional[str] = None
+    body: Optional[str] = None
+    channel_id: Optional[int] = None
+    agent_id: Optional[int] = None  # 传 null 清除（改自动认领）
+    cron_kind: Optional[str] = None
+    run_at: Optional[str] = None
+    time_of_day: Optional[str] = None
+    time: Optional[str] = None
+    weekday: Optional[int] = None
+    enabled: Optional[bool] = None
+
 
 # ---------------------------------------------------------------- app factory
 def create_app(data_dir: Optional[str] = None) -> FastAPI:
@@ -715,6 +989,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     def set_task(task_id: int, **fields: Any) -> dict:
         fields["updated_at"] = now_iso()
+        if fields.get("status") == "done" and not fields.get("finished_at"):
+            fields["finished_at"] = fields["updated_at"]
         cols = ",".join(f"{k}=?" for k in fields)
         db.x(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
         r = get_task(task_id)
@@ -1348,10 +1624,52 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         except Exception as e:  # noqa: BLE001 - 失败统一进 failed 并尝试改派
             await fail_and_maybe_reroute(get_task(task_id), str(e)[:500], auto_reroute=auto_reroute)
 
+    def run_due_schedules(now: Optional[datetime] = None) -> int:
+        """定时任务到点建卡派发（复用任务创建逻辑：有成员 mention，否则 auto）。
+        错过的时间只补跑一次，下一次从现在往后算，不堆积。返回触发条数。"""
+        now = now or datetime.now(timezone.utc)
+        fired = 0
+        for s in db.q("SELECT * FROM schedules WHERE enabled=1 ORDER BY id"):
+            if not schedule_due(s, now):
+                continue
+            # 先推进 last/next 再派发，防同一条被重复触发
+            if s["cron_kind"] == "once":
+                nxt, enabled = None, 0
+            else:
+                nxt_dt = next_run_at(s["cron_kind"], s.get("run_at"),
+                                     s.get("time_of_day"), s.get("weekday"),
+                                     after=now)
+                nxt, enabled = (nxt_dt.astimezone(timezone.utc).isoformat()
+                                if nxt_dt else None), 1
+            db.x("UPDATE schedules SET last_run_at=?,next_run_at=?,enabled=?,updated_at=?"
+                 " WHERE id=?", (now_iso(), nxt, enabled, now_iso(), s["id"]))
+            try:
+                create_task_internal(TaskIn(
+                    channel_id=s["channel_id"], title=s["title"],
+                    body=s.get("body") or "",
+                    assign_mode="mention" if s.get("agent_id") else "auto",
+                    agent_id=s.get("agent_id") or None,
+                    use_channel_default=False), None)  # type: ignore[arg-type]
+                fired += 1
+            except Exception as e:  # noqa: BLE001 - 频道/成员已删等：报到频道外只记日志式消息
+                try:
+                    add_message(s["channel_id"], "system", None, "系统",
+                                f"⏰ 定时任务「{s['title']}」到点但派发失败：{str(e)[:200]}")
+                except Exception:
+                    pass
+            publish("schedule.updated", {"id": s["id"]})
+        return fired
+
     async def lease_patrol() -> None:
         interval = int(os.environ.get("LEASE_CHECK_SECONDS", "30"))
         while True:
             await asyncio.sleep(interval)
+            try:
+                run_due_schedules()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
             try:
                 cutoff = time.time() - lease_seconds
                 rows = db.q("SELECT * FROM tasks WHERE status IN ('claimed','running')"
@@ -1456,6 +1774,21 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.get("/api/agents", dependencies=[Depends(require_auth)])
     def list_agents():
         return [pub_agent(db, r) for r in db.q("SELECT * FROM agents ORDER BY id")]
+
+    @app.get("/api/agents/stats", dependencies=[Depends(require_auth)])
+    def agents_stats():
+        """绩效/额度：今日/本周完成、成功率、在手；额度读 DATA_DIR/worker-quota.json。"""
+        quota_data = None
+        qpath = pathlib.Path(data_dir) / "worker-quota.json"
+        if qpath.exists():
+            try:
+                quota_data = json.loads(qpath.read_text(encoding="utf-8"))
+            except Exception:
+                quota_data = None
+        return compute_agent_stats(
+            db.q("SELECT * FROM agents ORDER BY id"),
+            db.q("SELECT id,agent_id,status,finished_at,updated_at FROM tasks"),
+            quota_data)
 
     @app.post("/api/agents", dependencies=[Depends(require_auth)])
     def create_agent(body: AgentIn):
@@ -2149,6 +2482,108 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 created += 1
             publish("checklist.updated", {})
         return {"ok": True, "created": created}
+
+    # ---------- 定时 / 周期任务 ----------
+    def schedule_view(r: dict) -> dict:
+        ch = db.one("SELECT name FROM channels WHERE id=?", (r["channel_id"],))
+        ag = db.one("SELECT name FROM agents WHERE id=?", (r["agent_id"],)) if r.get("agent_id") else None
+        return pub_schedule(r, ch["name"] if ch else None, ag["name"] if ag else None)
+
+    def validate_schedule(title, channel_id, agent_id, cron_kind,
+                          run_at, time_of_day, weekday) -> Optional[datetime]:
+        """校验并返回 next_run_at（带时区）；不合法抛 400/404。"""
+        if not (title or "").strip():
+            raise HTTPException(400, "定时任务标题不能为空")
+        if not db.one("SELECT id FROM channels WHERE id=?", (channel_id,)):
+            raise HTTPException(404, "channel not found")
+        if agent_id and not db.one("SELECT id FROM agents WHERE id=?", (agent_id,)):
+            raise HTTPException(404, "agent not found")
+        if cron_kind not in ("once", "daily", "weekly"):
+            raise HTTPException(400, "cron_kind must be once|daily|weekly")
+        if cron_kind == "once" and parse_iso(run_at) is None:
+            raise HTTPException(400, "once 类型必须填 run_at（触发时间）")
+        if cron_kind in ("daily", "weekly") and parse_time_of_day(time_of_day) is None:
+            raise HTTPException(400, "daily/weekly 类型必须填 time_of_day（HH:MM）")
+        if cron_kind == "weekly" and (weekday is None or not 0 <= int(weekday) <= 6):
+            raise HTTPException(400, "weekly 类型必须填 weekday（0=周一…6=周日）")
+        return next_run_at(cron_kind, run_at, time_of_day, weekday)
+
+    @app.get("/api/schedules", dependencies=[Depends(require_auth)])
+    def list_schedules():
+        return [schedule_view(r) for r in db.q("SELECT * FROM schedules ORDER BY id")]
+
+    @app.post("/api/schedules", dependencies=[Depends(require_auth)])
+    def create_schedule(body: ScheduleIn):
+        tod = body.time_of_day or body.time
+        nxt = validate_schedule(body.title, body.channel_id, body.agent_id,
+                                body.cron_kind, body.run_at, tod, body.weekday)
+        sid = db.x("INSERT INTO schedules(title,body,channel_id,agent_id,cron_kind,run_at,"
+                   "time_of_day,weekday,enabled,next_run_at,created_at,updated_at)"
+                   " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (body.title.strip(), body.body or "", body.channel_id,
+                    body.agent_id or None, body.cron_kind, body.run_at, tod,
+                    body.weekday, int(body.enabled),
+                    nxt.astimezone(timezone.utc).isoformat() if nxt else None,
+                    now_iso(), now_iso()))
+        publish("schedule.updated", {"id": sid})
+        return schedule_view(db.one("SELECT * FROM schedules WHERE id=?", (sid,)))
+
+    @app.patch("/api/schedules/{sid}", dependencies=[Depends(require_auth)])
+    def patch_schedule(sid: int, body: SchedulePatch):
+        r = db.one("SELECT * FROM schedules WHERE id=?", (sid,))
+        if not r:
+            raise HTTPException(404, "schedule not found")
+        merged = dict(r)
+        for k in ("title", "body", "channel_id", "cron_kind", "run_at", "weekday"):
+            if getattr(body, k) is not None:
+                merged[k] = getattr(body, k)
+        if body.time_of_day is not None or body.time is not None:
+            merged["time_of_day"] = body.time_of_day or body.time
+        if "agent_id" in body.model_fields_set:
+            merged["agent_id"] = body.agent_id or None
+        if body.enabled is not None:
+            merged["enabled"] = int(body.enabled)
+        nxt = validate_schedule(merged["title"], merged["channel_id"],
+                                merged.get("agent_id"), merged["cron_kind"],
+                                merged.get("run_at"), merged.get("time_of_day"),
+                                merged.get("weekday"))
+        # 停用时保留原 next；重新启用/改时间才重算（once 过期则下轮巡检补跑）
+        timing_changed = any(getattr(body, k) is not None for k in
+                             ("cron_kind", "run_at", "time_of_day", "time", "weekday"))
+        if merged["enabled"] and (timing_changed or body.enabled or not r.get("next_run_at")):
+            merged["next_run_at"] = (nxt.astimezone(timezone.utc).isoformat()
+                                     if nxt else None)
+        db.x("UPDATE schedules SET title=?,body=?,channel_id=?,agent_id=?,cron_kind=?,"
+             "run_at=?,time_of_day=?,weekday=?,enabled=?,next_run_at=?,updated_at=?"
+             " WHERE id=?",
+             (str(merged["title"]).strip(), merged.get("body") or "", merged["channel_id"],
+              merged.get("agent_id"), merged["cron_kind"], merged.get("run_at"),
+              merged.get("time_of_day"), merged.get("weekday"), merged["enabled"],
+              merged.get("next_run_at"), now_iso(), sid))
+        publish("schedule.updated", {"id": sid})
+        return schedule_view(db.one("SELECT * FROM schedules WHERE id=?", (sid,)))
+
+    @app.delete("/api/schedules/{sid}", dependencies=[Depends(require_auth)])
+    def delete_schedule(sid: int):
+        if not db.one("SELECT id FROM schedules WHERE id=?", (sid,)):
+            raise HTTPException(404, "schedule not found")
+        db.x("DELETE FROM schedules WHERE id=?", (sid,))
+        publish("schedule.updated", {"id": sid})
+        return {"ok": True}
+
+    # ---------- 每日战报 ----------
+    @app.get("/api/report/daily", dependencies=[Depends(require_auth)])
+    def daily_report(date: str = ""):
+        ref = None
+        if (date or "").strip():
+            try:
+                ref = datetime.strptime(date.strip(), "%Y-%m-%d").date()
+            except ValueError:
+                raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
+        names = {a["id"]: a["name"] for a in db.q("SELECT id,name FROM agents")}
+        return build_daily_report(db.q("SELECT * FROM tasks ORDER BY id"),
+                                  db.q("SELECT * FROM checklist ORDER BY id"),
+                                  names, ref)
 
     @app.get("/api/stats", dependencies=[Depends(require_auth)])
     def stats():
