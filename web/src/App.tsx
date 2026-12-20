@@ -538,6 +538,8 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
                   <span className="kcard-meta">
                     <span className="badge st-claimed">常态清单</span>
                     <span>{defaultName ? `默认：${defaultName}` : '未下发'}</span>
+                    {c.last_task_id != null && (
+                      <span>最近 #{c.last_task_id} {TASK_BADGE[c.last_task_status || ''] || c.last_task_status}</span>)}
                     {c.channel_id == null && <span>未归属</span>}
                     <span>{fmtTime(c.created_at)}</span>
                   </span>

@@ -854,6 +854,33 @@ def pub_schedule(r: dict, channel_name: Optional[str] = None,
             "created_at": r.get("created_at"), "updated_at": r.get("updated_at")}
 
 
+ACTIVE_TASK_STATUSES = ("queued", "pending_approval", "claimed", "running", "review")
+
+def pub_checklist(db: DB, r: dict) -> dict:
+    """清单项 + 关联最近任务（号/状态/标题），供看板卡片显示。"""
+    out = dict(r)
+    t = db.one("SELECT id,status,title,updated_at FROM tasks WHERE checklist_id=? ORDER BY id DESC LIMIT 1",
+               (r["id"],))
+    out["last_task_id"] = t["id"] if t else None
+    out["last_task_status"] = t["status"] if t else None
+    out["last_task_title"] = t["title"] if t else None
+    return out
+
+def sync_checklist_status(db: DB, checklist_id) -> bool:
+    """清单 doing 但已无未结束关联任务（完成/取消/失败/阻塞/删除）时自动回待办。"""
+    if not checklist_id:
+        return False
+    item = db.one("SELECT id,status FROM checklist WHERE id=?", (checklist_id,))
+    if not item or item["status"] != "doing":
+        return False
+    ph = ",".join("?" * len(ACTIVE_TASK_STATUSES))
+    active = db.one(f"SELECT COUNT(*) c FROM tasks WHERE checklist_id=? AND status IN ({ph})",
+                    (checklist_id, *ACTIVE_TASK_STATUSES))
+    if active and active["c"]:
+        return False
+    db.x("UPDATE checklist SET status='todo',updated_at=? WHERE id=?", (now_iso(), checklist_id))
+    return True
+
 def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     agent_name = None
     if r.get("agent_id"):
@@ -1209,6 +1236,12 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             # 公司记忆自动沉淀（source_task_id 去重，重复进入只更新同一条）
             try:
                 record_task_memory(db, r)
+            except Exception:
+                pass
+        if fields.get("status") in ("done", "cancelled", "failed", "blocked"):
+            try:
+                if sync_checklist_status(db, r.get("checklist_id")):
+                    publish("checklist.updated", {"id": r.get("checklist_id")})
             except Exception:
                 pass
         publish("task.updated", pub_task(db, r))
@@ -2461,6 +2494,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         for i in ids:
             db.x("DELETE FROM task_events WHERE task_id=?", (i,))
             db.x("DELETE FROM tasks WHERE id=?", (i,))
+        try:
+            if sync_checklist_status(db, task.get("checklist_id")):
+                publish("checklist.updated", {"id": task.get("checklist_id")})
+        except Exception:
+            pass
         publish("task.deleted", {"id": tid, "channel_id": task["channel_id"]})
         return {"ok": True}
 
@@ -2602,12 +2640,17 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     # ---------- 常态化任务清单 ----------
     @app.get("/api/checklist", dependencies=[Depends(require_auth)])
     def list_checklist(channel_id: Optional[int] = None):
+        # 自愈存量卡住：doing 但关联任务已结束/不存在的回待办
+        for it in db.q("SELECT id FROM checklist WHERE status='doing'"):
+            sync_checklist_status(db, it["id"])
         order = "ORDER BY CASE status WHEN 'doing' THEN 0 WHEN 'todo' THEN 1 ELSE 2 END, sort, id"
         if channel_id is None:
-            return db.q(f"SELECT * FROM checklist {order}")
-        # 指定频道：该频道归属 + 未归属（channel_id 为空）一并返回
-        return db.q(f"SELECT * FROM checklist WHERE channel_id=? OR channel_id IS NULL {order}",
-                    (channel_id,))
+            rows = db.q(f"SELECT * FROM checklist {order}")
+        else:
+            # 指定频道：该频道归属 + 未归属（channel_id 为空）一并返回
+            rows = db.q(f"SELECT * FROM checklist WHERE channel_id=? OR channel_id IS NULL {order}",
+                        (channel_id,))
+        return [pub_checklist(db, r) for r in rows]
 
     @app.post("/api/checklist", dependencies=[Depends(require_auth)])
     def create_checklist(body: ChecklistIn):
@@ -2616,7 +2659,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         cid = db.x("INSERT INTO checklist(title,note,status,source,channel_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                    (body.title.strip(), body.note, body.status, body.source, body.channel_id, now_iso(), now_iso()))
         publish("checklist.updated", {"id": cid})
-        return db.one("SELECT * FROM checklist WHERE id=?", (cid,))
+        return pub_checklist(db, db.one("SELECT * FROM checklist WHERE id=?", (cid,)))
 
     @app.patch("/api/checklist/{cid}", dependencies=[Depends(require_auth)])
     def update_checklist(cid: int, body: ChecklistPatch):
@@ -2629,7 +2672,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             db.x(f"UPDATE checklist SET {sets},updated_at=? WHERE id=?",
                  tuple(getattr(body, f) for f in sorted(fields)) + (now_iso(), cid))
         publish("checklist.updated", {"id": cid})
-        return db.one("SELECT * FROM checklist WHERE id=?", (cid,))
+        return pub_checklist(db, db.one("SELECT * FROM checklist WHERE id=?", (cid,)))
 
     @app.delete("/api/checklist/{cid}", dependencies=[Depends(require_auth)])
     def delete_checklist(cid: int):

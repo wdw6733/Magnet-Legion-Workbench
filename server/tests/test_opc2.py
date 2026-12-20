@@ -267,3 +267,32 @@ def test_checklist_dispatch_dedup(client, auth):
     # 清单不存在
     assert client.post("/api/tasks", headers=auth, json={
         **payload, "checklist_id": 99999, "title": "x"}).status_code == 404
+
+
+def test_checklist_doing_syncs_back_to_todo(client, auth):
+    cid = first_channel(client, auth)
+    idle = client.post("/api/agents", headers=auth, json={
+        "name": "停用成员2", "adapter": "mock", "enabled": False}).json()
+    item = client.post("/api/checklist", headers=auth,
+                       json={"title": "联动清单", "channel_id": cid}).json()
+    client.patch(f"/api/checklist/{item['id']}", headers=auth, json={"status": "doing"})
+    t = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "联动清单：做甲", "body": "做甲",
+        "assign_mode": "mention", "agent_id": idle["id"],
+        "checklist_id": item["id"]}).json()
+    # 任务未结束：清单保持 doing，卡片带最近任务
+    items = client.get("/api/checklist", headers=auth).json()
+    me = [c for c in items if c["id"] == item["id"]][0]
+    assert me["status"] == "doing"
+    assert me["last_task_id"] == t["id"] and me["last_task_status"] == "queued"
+    # 取消任务 -> 清单自动回待办
+    client.post(f"/api/tasks/{t['id']}/cancel", headers=auth, json={})
+    items = client.get("/api/checklist", headers=auth).json()
+    me = [c for c in items if c["id"] == item["id"]][0]
+    assert me["status"] == "todo"
+    assert me["last_task_status"] == "cancelled"
+    # 存量卡住自愈：手动置 doing 且无未结束任务，列表即回待办
+    client.patch(f"/api/checklist/{item['id']}", headers=auth, json={"status": "doing"})
+    items = client.get("/api/checklist", headers=auth).json()
+    me = [c for c in items if c["id"] == item["id"]][0]
+    assert me["status"] == "todo"

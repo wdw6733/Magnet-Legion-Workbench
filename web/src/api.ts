@@ -84,6 +84,7 @@ export interface PlanItem {
 export interface ChecklistItem {
   id: number; title: string; note?: string; status: 'todo' | 'doing' | 'done';
   source?: string; channel_id?: number | null; created_at?: string;
+  last_task_id?: number | null; last_task_status?: string | null; last_task_title?: string | null;
 }
 
 export interface Attachment { name: string; url: string; size?: number; mime?: string }
