@@ -734,6 +734,7 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
          "created_at": r["created_at"], "updated_at": r["updated_at"],
          "claimed_at": r["claimed_at"], "finished_at": r["finished_at"],
          "attempts": r["attempts"], "needs_approval": bool(r["needs_approval"]),
+         "checklist_id": r.get("checklist_id"),
          "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), [])}
     if detail:
         t["events"] = db.q("SELECT id,kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id",
@@ -835,6 +836,7 @@ class TaskIn(BaseModel):
     auto_accept: bool = False
     skill_ids: list[int] = []
     use_channel_default: bool = True
+    checklist_id: Optional[int] = None  # 清单下发防重：同清单同标题已有未结束任务则拒绝
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -935,6 +937,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("ALTER TABLE channels ADD COLUMN default_agent_id INTEGER")
     if "channel_id" not in [r["name"] for r in db.q("PRAGMA table_info(checklist)")]:
         db.x("ALTER TABLE checklist ADD COLUMN channel_id INTEGER")
+    if "checklist_id" not in [r["name"] for r in db.q("PRAGMA table_info(tasks)")]:
+        db.x("ALTER TABLE tasks ADD COLUMN checklist_id INTEGER")
     seed(db)
 
     @asynccontextmanager
@@ -2003,12 +2007,27 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                         body.assign_mode = "mention"
                         body.agent_id = agent["id"]
                         via_channel_default = agent["name"]
+        if body.checklist_id is not None:
+            if not db.one("SELECT id FROM checklist WHERE id=?", (body.checklist_id,)):
+                raise HTTPException(404, "checklist item not found")
+            # 防重复下发：同清单同指令（标题指纹）已有未结束任务则拒绝；
+            # 旧任务没带 checklist_id 时按同频道同标题兜底比对。
+            dup = db.one(
+                "SELECT id,status FROM tasks WHERE title=? AND status IN"
+                " ('pending_approval','queued','claimed','running','review')"
+                " AND (checklist_id=? OR (checklist_id IS NULL AND channel_id=?))"
+                " ORDER BY id DESC LIMIT 1",
+                (body.title.strip(), body.checklist_id, body.channel_id))
+            if dup:
+                raise HTTPException(
+                    409, f"该清单已下发任务 #{dup['id']}（{dup['status']}），"
+                         "勿重复下发；等它结束或先取消再下发。")
         approval = needs_approval_check(body)
         tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
-                   "needs_approval,attachments,auto_accept,skill_ids,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (body.channel_id, body.title, body.body, json.dumps(body.tags), body.priority,
+                   "needs_approval,attachments,auto_accept,skill_ids,checklist_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (body.channel_id, body.title.strip(), body.body, json.dumps(body.tags), body.priority,
                     body.assign_mode, "pending_approval" if approval else "queued",
-                    body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), json.dumps(body.skill_ids), now_iso(), now_iso()))
+                    body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), json.dumps(body.skill_ids), body.checklist_id, now_iso(), now_iso()))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
         if via_channel_default:
             add_event(tid, "channel_default", f"频道默认成员：{via_channel_default}")

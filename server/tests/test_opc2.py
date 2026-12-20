@@ -232,3 +232,38 @@ def test_daily_report_api(client, auth):
                       headers=auth).status_code == 400
     r2 = client.get("/api/report/daily?date=2026-12-23", headers=auth).json()
     assert r2["date"] == "2026-12-23" and r2["yesterday"]["date"] == "2026-12-22"
+
+
+def test_checklist_dispatch_dedup(client, auth):
+    cid = first_channel(client, auth)
+    # 停用成员 mention -> 任务挂 queued，便于测防重
+    idle = client.post("/api/agents", headers=auth, json={
+        "name": "停用成员", "adapter": "mock", "enabled": False}).json()
+    item = client.post("/api/checklist", headers=auth,
+                       json={"title": "防重清单", "channel_id": cid}).json()
+    payload = {"channel_id": cid, "title": "防重清单：做甲", "body": "做甲",
+               "assign_mode": "mention", "agent_id": idle["id"],
+               "checklist_id": item["id"]}
+    t1 = client.post("/api/tasks", headers=auth, json=payload)
+    assert t1.status_code == 200, t1.text
+    assert t1.json()["checklist_id"] == item["id"]
+    assert t1.json()["status"] == "queued"
+    dup = client.post("/api/tasks", headers=auth, json=payload)
+    assert dup.status_code == 409
+    assert f"#{t1.json()['id']}" in dup.json()["detail"]
+    # 同清单不同指令（标题不同）可下发
+    other = client.post("/api/tasks", headers=auth,
+                        json={**payload, "title": "防重清单：做乙", "body": "做乙"})
+    assert other.status_code == 200, other.text
+    # 取消后同指令可再下发
+    client.post(f"/api/tasks/{t1.json()['id']}/cancel", headers=auth, json={})
+    again = client.post("/api/tasks", headers=auth, json=payload)
+    assert again.status_code == 200, again.text
+    # 不带 checklist_id 的普通建卡不受防重影响
+    plain = client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "防重清单：做甲", "body": "做甲",
+        "assign_mode": "mention", "agent_id": idle["id"]})
+    assert plain.status_code == 200
+    # 清单不存在
+    assert client.post("/api/tasks", headers=auth, json={
+        **payload, "checklist_id": 99999, "title": "x"}).status_code == 404

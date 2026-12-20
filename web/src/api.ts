@@ -107,6 +107,7 @@ export interface Task {
   finished_at?: string | null;
   attempts?: number;
   needs_approval?: boolean;
+  checklist_id?: number | null;
   events?: TaskEvent[];
   attachments?: Attachment[];
   artifacts?: Artifact[];
@@ -320,6 +321,7 @@ export const api = {
     agent_id?: number;
     needs_approval?: boolean;
     use_channel_default?: boolean;
+    checklist_id?: number;
   }) => post<Task>('/tasks', body),
   approve: (id: number, opinion?: string) => post<Task>(`/tasks/${id}/approve`, { opinion }),
   reject: (id: number, opinion: string) => post<Task>(`/tasks/${id}/reject`, { opinion }),
