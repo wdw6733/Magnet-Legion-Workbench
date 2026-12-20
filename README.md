@@ -57,7 +57,8 @@ Web 版 (容器直出) ───┘                    │
 | --- | --- | --- |
 | Web 版 | 容器直出（React） | 浏览器打开后端地址即用，与 PC / 安卓同一份前端代码 |
 | PC 端 | Tauri（Windows） | 壳 + 原生通知 / 托盘，业务状态仍在容器后端 |
-| 安卓端 | Capacitor（APK） | 壳 + 推送通知，随时在手机上下任务、批审批 |
+| 安卓端 | Flutter 原生（APK） | 原生界面，随时在手机上下任务、批审批；同一份代码兼容 Windows |
+| 安卓端（旧） | Capacitor（APK） | 套壳版，已弃用，保留仅供参考 |
 
 三端首次打开都要填**后端地址**（见快速开始），之后自动记住。
 
@@ -165,7 +166,8 @@ NetBird：  http://<服务器的NetBird地址>:8930
 ├── web/                     # React 前端（三端共用，Vite 构建产物 web/dist）
 ├── clients/
 │   ├── pc/                  # Tauri PC 壳
-│   └── android/             # Capacitor 安卓壳
+│   ├── flutter/             # Flutter 原生 App（安卓优先，兼容 Windows）
+│   └── android/             # Capacitor 安卓壳（旧，弃用）
 ├── docs/
 │   ├── architecture.md      # 架构定版
 │   └── api-contract.md      # API 契约 v0.1

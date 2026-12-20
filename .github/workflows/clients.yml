@@ -110,3 +110,46 @@ jobs:
           name: legion-android-debug-apk
           path: clients/android/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+  flutter-android:
+    name: 安卓端 Flutter 原生（debug APK）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 补齐 Gradle wrapper（仓库只存手写最小工程）
+        working-directory: clients/flutter
+        run: |
+          if [ ! -f android/gradlew ]; then
+            TMP=$(mktemp -d)
+            flutter create --platforms=android --project-name legion_workbench "$TMP/app" >/dev/null
+            cp -r "$TMP/app/android/gradle" android/
+            cp "$TMP/app/android/gradlew" "$TMP/app/android/gradlew.bat" android/ || cp "$TMP/app/android/gradlew" android/
+            chmod +x android/gradlew
+          fi
+
+      - name: 构建原生 APK
+        working-directory: clients/flutter
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings || true
+          flutter build apk --debug
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: legion-flutter-apk
+          path: clients/flutter/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
