@@ -247,10 +247,11 @@ export default function App() {
               <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
             </span>
           </div>
-          {!fold.checklist && (<ChecklistPanel items={checklist} notify={notify} onChanged={() => void loadAll()}
-            onDispatch={async (item) => {
+          {!fold.checklist && (<ChecklistPanel agents={agents} items={checklist} notify={notify} onChanged={() => void loadAll()}
+            onDispatch={async (item, agentId) => {
               if (!channel) return notify('先选频道', true);
-              await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''), assign_mode: 'auto' });
+              await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''),
+                assign_mode: agentId ? 'mention' : 'auto', agent_id: agentId || undefined });
               await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
               notify('已下发为任务'); void loadAll();
             }} />)}
@@ -396,11 +397,12 @@ function TaskBoard({ tasks, channels, agents, onJump, onChanged, notify }: {
 }
 
 
-function ChecklistPanel({ items, notify, onChanged, onDispatch }: {
-  items: ChecklistItem[]; notify: (m: string, e?: boolean) => void;
-  onChanged: () => void; onDispatch: (i: ChecklistItem) => Promise<void>;
+function ChecklistPanel({ agents, items, notify, onChanged, onDispatch }: {
+  agents: Agent[]; items: ChecklistItem[]; notify: (m: string, e?: boolean) => void;
+  onChanged: () => void; onDispatch: (i: ChecklistItem, agentId: number) => Promise<void>;
 }) {
   const [draft, setDraft] = useState('');
+  const [dispatchTo, setDispatchTo] = useState(0);
   const [openNote, setOpenNote] = useState<number | null>(null);
   async function add() {
     if (!draft.trim()) return;
@@ -409,6 +411,14 @@ function ChecklistPanel({ items, notify, onChanged, onDispatch }: {
   }
   return (
     <div className="checklist">
+      <label className="check-dispatch-to">下发给
+        <select value={dispatchTo} onChange={(e) => setDispatchTo(Number(e.target.value))}>
+          <option value={0}>自动认领</option>
+          {agents.filter((a) => a.enabled).map((a) => (
+            <option key={a.id} value={a.id}>{a.name}</option>
+          ))}
+        </select>
+      </label>
       {items.map((i) => (
         <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''}`}>
           <input type="checkbox" checked={i.status === 'done'}
@@ -419,7 +429,7 @@ function ChecklistPanel({ items, notify, onChanged, onDispatch }: {
             {i.status === 'doing' ? '🔄 ' : ''}{i.title}{i.note ? (openNote === i.id ? ' ▾' : ' ▸') : ''}
             {openNote === i.id && i.note && <span className="check-note">{i.note}</span>}
           </span>
-          {i.status !== 'done' && <button className="link-btn" title="下发为任务" onClick={() => void onDispatch(i)}>下发</button>}
+          {i.status !== 'done' && <button className="link-btn" title="下发为任务" onClick={() => void onDispatch(i, dispatchTo)}>下发</button>}
           <button className="link-btn check-del" title="删除"
             onClick={async () => { await api.deleteChecklist(i.id); onChanged(); }}>✕</button>
         </div>
