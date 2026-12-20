@@ -271,7 +271,8 @@ def seed(db: DB) -> None:
 def pub_channel(r: dict) -> dict:
     return {"id": r["id"], "name": r["name"], "icon": r["icon"],
             "default_tags": jload(r["default_tags"], []), "sort": r["sort"],
-            "skill_ids": jload(r.get("skill_ids"), [])}
+            "skill_ids": jload(r.get("skill_ids"), []),
+            "default_agent_id": r.get("default_agent_id")}
 
 
 def pub_config(config: dict) -> dict:
@@ -367,6 +368,7 @@ class ChannelIn(BaseModel):
     icon: str = ""
     default_tags: list[str] = Field(default_factory=list)
     skill_ids: list[int] = []
+    default_agent_id: Optional[int] = None
 
 class ChannelPatch(BaseModel):
     name: Optional[str] = None
@@ -374,6 +376,7 @@ class ChannelPatch(BaseModel):
     default_tags: Optional[list[str]] = None
     sort: Optional[int] = None
     skill_ids: Optional[list[int]] = None
+    default_agent_id: Optional[int] = None  # 0 = 清除默认成员
 
 class AgentIn(BaseModel):
     name: str
@@ -432,6 +435,7 @@ class TaskIn(BaseModel):
     attachments: list[dict] = Field(default_factory=list)
     auto_accept: bool = False
     skill_ids: list[int] = []
+    use_channel_default: bool = True
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -482,6 +486,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     for tbl in ("channels", "tasks"):
         if "skill_ids" not in [r["name"] for r in db.q(f"PRAGMA table_info({tbl})")]:
             db.x(f"ALTER TABLE {tbl} ADD COLUMN skill_ids TEXT DEFAULT '[]'")
+    if "default_agent_id" not in [r["name"] for r in db.q("PRAGMA table_info(channels)")]:
+        db.x("ALTER TABLE channels ADD COLUMN default_agent_id INTEGER")
     seed(db)
 
     @asynccontextmanager
@@ -1219,8 +1225,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/channels", dependencies=[Depends(require_auth)])
     def create_channel(body: ChannelIn):
         sort = (db.one("SELECT COALESCE(MAX(sort),-1)+1 s FROM channels")["s"])
-        cid = db.x("INSERT INTO channels(name,icon,default_tags,sort,skill_ids,created_at) VALUES(?,?,?,?,?,?)",
-                   (body.name, body.icon, json.dumps(body.default_tags), sort, json.dumps(body.skill_ids), now_iso()))
+        cid = db.x("INSERT INTO channels(name,icon,default_tags,sort,skill_ids,default_agent_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                   (body.name, body.icon, json.dumps(body.default_tags), sort, json.dumps(body.skill_ids),
+                    body.default_agent_id or None, now_iso()))
         return pub_channel(db.one("SELECT * FROM channels WHERE id=?", (cid,)))
 
     @app.patch("/api/channels/{cid}", dependencies=[Depends(require_auth)])
@@ -1234,6 +1241,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if body.default_tags is not None: fields["default_tags"] = json.dumps(body.default_tags)
         if body.sort is not None: fields["sort"] = body.sort
         if body.skill_ids is not None: fields["skill_ids"] = json.dumps(body.skill_ids)
+        if body.default_agent_id is not None:
+            fields["default_agent_id"] = body.default_agent_id or None
         if fields:
             db.x(f"UPDATE channels SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
                  (*fields.values(), cid))
@@ -1455,6 +1464,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(400, "assign_mode must be auto|mention|broadcast")
         if body.assign_mode == "mention" and not body.agent_id:
             raise HTTPException(400, "mention 模式必须提供 agent_id")
+        via_channel_default = ""
         if body.assign_mode == "auto" and not body.agent_id:
             text = f"{body.title}\n{body.body}"
             cands = [a for a in db.q("SELECT id,name FROM agents WHERE enabled=1")
@@ -1463,6 +1473,15 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 hit = max(cands, key=lambda a: len(a["name"]))
                 body.assign_mode = "mention"
                 body.agent_id = hit["id"]
+            elif body.use_channel_default:
+                ch = db.one("SELECT default_agent_id FROM channels WHERE id=?", (body.channel_id,))
+                da = (ch or {}).get("default_agent_id")
+                if da:
+                    agent = db.one("SELECT id,name FROM agents WHERE id=? AND enabled=1", (da,))
+                    if agent:
+                        body.assign_mode = "mention"
+                        body.agent_id = agent["id"]
+                        via_channel_default = agent["name"]
         approval = needs_approval_check(body)
         tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
                    "needs_approval,attachments,auto_accept,skill_ids,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1470,6 +1489,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     body.assign_mode, "pending_approval" if approval else "queued",
                     body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), json.dumps(body.skill_ids), now_iso(), now_iso()))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
+        if via_channel_default:
+            add_event(tid, "channel_default", f"频道默认成员：{via_channel_default}")
         task = get_task(tid)
         publish("task.created", pub_task(db, task))
         if approval:

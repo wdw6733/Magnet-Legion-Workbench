@@ -269,3 +269,34 @@ def test_code_render_agent_create_and_ping_missing(client, auth):
     aid = r.json()["id"]
     r = client.post(f"/api/agents/{aid}/ping", headers=auth)
     assert r.status_code == 200 and r.json()["ok"] is False
+
+
+def test_channel_default_agent_routing(client, auth):
+    mock = agent_by_name(client, auth, "Mock示例智能体")
+    other = client.post("/api/agents", headers=auth, json={
+        "name": "另一成员", "adapter": "mock", "enabled": True, "tags": ["text"]}).json()
+    ch = client.post("/api/channels", headers=auth, json={
+        "name": "视频频道", "icon": "🎬", "default_tags": [],
+        "default_agent_id": mock["id"]}).json()
+    assert ch["default_agent_id"] == mock["id"]
+    # auto 任务走频道默认成员
+    t = client.post("/api/tasks", headers=auth, json={
+        "channel_id": ch["id"], "title": "普通任务", "body": "x",
+        "assign_mode": "auto"}).json()
+    assert t["agent_id"] == mock["id"] and t["assign_mode"] == "mention"
+    detail = client.get(f"/api/tasks/{t['id']}", headers=auth).json()
+    assert any("频道默认成员" in (e.get("detail") or "") for e in detail.get("events", []))
+    # @指定优先于频道默认
+    t2 = client.post("/api/tasks", headers=auth, json={
+        "channel_id": ch["id"], "title": "@另一成员 干活", "body": "@另一成员 干活",
+        "assign_mode": "auto"}).json()
+    assert t2["agent_id"] == other["id"]
+    # use_channel_default=False 时不走默认（自动认领不指定 mock 亦可，只验不强制 mention）
+    t3 = client.post("/api/tasks", headers=auth, json={
+        "channel_id": ch["id"], "title": "量子任务", "body": "x", "tags": ["quantum"],
+        "assign_mode": "auto", "use_channel_default": False}).json()
+    assert t3["assign_mode"] == "auto"
+    # 清除默认成员
+    ch2 = client.patch(f"/api/channels/{ch['id']}", headers=auth,
+                       json={"default_agent_id": 0}).json()
+    assert ch2["default_agent_id"] is None

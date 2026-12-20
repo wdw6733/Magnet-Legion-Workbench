@@ -251,7 +251,9 @@ export default function App() {
             onDispatch={async (item, agentId) => {
               if (!channel) return notify('先选频道', true);
               await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''),
-                assign_mode: agentId ? 'mention' : 'auto', agent_id: agentId || undefined });
+                assign_mode: agentId > 0 ? 'mention' : 'auto',
+                agent_id: agentId > 0 ? agentId : undefined,
+                use_channel_default: agentId === -1 });
               await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
               notify('已下发为任务'); void loadAll();
             }} />)}
@@ -266,6 +268,9 @@ export default function App() {
         <section className="chat">
           <div className="chat-head">
             <span className="chat-title">{channel ? `${channel.icon || '💬'} ${channel.name}` : '选择频道'}</span>
+            {channel?.default_agent_id ? (
+              <span className="chat-tags">默认成员：<span className="tag-chip">{agents.find((a) => a.id === channel.default_agent_id)?.name || channel.default_agent_id}</span></span>
+            ) : null}
             {channel?.default_tags && channel.default_tags.length > 0 && (
               <span className="chat-tags">
                 默认能力：{channel.default_tags.map((t) => <span key={t} className="tag-chip">{t}</span>)}
@@ -329,7 +334,7 @@ export default function App() {
       </div>
 
       {channelMgrOpen && (
-        <ChannelManager channels={channels} skills={skills} onClose={() => setChannelMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
+        <ChannelManager channels={channels} skills={skills} agents={agents} onClose={() => setChannelMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
       )}
       {agentMgrOpen && (
         <AgentManager agents={agents} skills={skills} onClose={() => setAgentMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
@@ -402,7 +407,7 @@ function ChecklistPanel({ agents, items, notify, onChanged, onDispatch }: {
   onChanged: () => void; onDispatch: (i: ChecklistItem, agentId: number) => Promise<void>;
 }) {
   const [draft, setDraft] = useState('');
-  const [dispatchTo, setDispatchTo] = useState(0);
+  const [dispatchTo, setDispatchTo] = useState(-1);
   const [openNote, setOpenNote] = useState<number | null>(null);
   async function add() {
     if (!draft.trim()) return;
@@ -413,6 +418,7 @@ function ChecklistPanel({ agents, items, notify, onChanged, onDispatch }: {
     <div className="checklist">
       <label className="check-dispatch-to">下发给
         <select value={dispatchTo} onChange={(e) => setDispatchTo(Number(e.target.value))}>
+          <option value={-1}>跟随频道默认成员</option>
           <option value={0}>自动认领</option>
           {agents.filter((a) => a.enabled).map((a) => (
             <option key={a.id} value={a.id}>{a.name}</option>

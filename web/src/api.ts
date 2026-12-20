@@ -19,6 +19,7 @@ export interface Channel {
   default_tags?: string[];
   sort?: number;
   skill_ids?: number[];
+  default_agent_id?: number | null;
 }
 
 export interface Agent {
@@ -204,7 +205,7 @@ export const api = {
   stats: () => request<Stats>('/stats'),
 
   channels: () => request<Channel[]>('/channels'),
-  createChannel: (body: { name: string; icon?: string; default_tags?: string[] }) =>
+  createChannel: (body: { name: string; icon?: string; default_tags?: string[]; skill_ids?: number[]; default_agent_id?: number }) =>
     post<Channel>('/channels', body),
   updateChannel: (id: number, body: Partial<Channel>) => patch<Channel>(`/channels/${id}`, body),
   deleteChannel: (id: number) => del<void>(`/channels/${id}`),
@@ -267,6 +268,7 @@ export const api = {
     auto_accept?: boolean;
     agent_id?: number;
     needs_approval?: boolean;
+    use_channel_default?: boolean;
   }) => post<Task>('/tasks', body),
   approve: (id: number, opinion?: string) => post<Task>(`/tasks/${id}/approve`, { opinion }),
   reject: (id: number, opinion: string) => post<Task>(`/tasks/${id}/reject`, { opinion }),

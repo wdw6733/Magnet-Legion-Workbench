@@ -681,8 +681,8 @@ interface ChannelManagerProps {
   notify: (msg: string, isErr?: boolean) => void;
 }
 
-export function ChannelManager({ channels, skills, onClose, onChanged, notify }: ChannelManagerProps & { skills: Skill[] }) {
-  const [form, setForm] = useState<{ id?: number; name: string; icon: string; tags: string; skillIds: number[] } | null>(null);
+export function ChannelManager({ channels, skills, agents, onClose, onChanged, notify }: ChannelManagerProps & { skills: Skill[]; agents: Agent[] }) {
+  const [form, setForm] = useState<{ id?: number; name: string; icon: string; tags: string; skillIds: number[]; defaultAgentId: number } | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function save() {
@@ -693,6 +693,7 @@ export function ChannelManager({ channels, skills, onClose, onChanged, notify }:
       icon: form.icon.trim() || '💬',
       default_tags: form.tags.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean),
       skill_ids: form.skillIds,
+      default_agent_id: form.defaultAgentId,
     };
     setBusy(true);
     try {
@@ -732,11 +733,12 @@ export function ChannelManager({ channels, skills, onClose, onChanged, notify }:
                 <div className="tag-row">
                   {(c.default_tags || []).map((t) => <span key={t} className="tag-chip">{t}</span>)}
                   {(c.default_tags || []).length === 0 && <span className="member-role">无默认标签</span>}
+                  {c.default_agent_id ? <span className="tag-chip">默认：{agents.find((a) => a.id === c.default_agent_id)?.name || c.default_agent_id}</span> : null}
                 </div>
               </div>
             </div>
             <div className="channel-card-actions">
-              <button className="btn btn-sm" onClick={() => setForm({ id: c.id, name: c.name, icon: c.icon || '', tags: (c.default_tags || []).join(', '), skillIds: c.skill_ids || [] })}>编辑</button>
+              <button className="btn btn-sm" onClick={() => setForm({ id: c.id, name: c.name, icon: c.icon || '', tags: (c.default_tags || []).join(', '), skillIds: c.skill_ids || [], defaultAgentId: c.default_agent_id || 0 })}>编辑</button>
               <button className="btn btn-sm btn-ghost-danger" onClick={() => void remove(c)}>删除</button>
             </div>
           </div>
@@ -749,6 +751,14 @@ export function ChannelManager({ channels, skills, onClose, onChanged, notify }:
             <label>频道名称<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="比如：视频创作" /></label>
           </div>
           <label>默认能力标签（逗号分隔，可空）<input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="video, writing" /></label>
+          <label>默认成员（本频道任务自动派给它，@指定优先）
+            <select value={form.defaultAgentId} onChange={(e) => setForm({ ...form, defaultAgentId: Number(e.target.value) })}>
+              <option value={0}>无（自动认领）</option>
+              {agents.filter((a) => a.enabled).map((a) => (
+                <option key={a.id} value={a.id}>{a.name}</option>
+              ))}
+            </select>
+          </label>
           <label>频道挂载技能（本频道任务自动注入）</label>
           <SkillPicker skills={skills} value={form.skillIds} onChange={(v) => setForm({ ...form, skillIds: v })} />
           <div className="form-actions">
@@ -757,7 +767,7 @@ export function ChannelManager({ channels, skills, onClose, onChanged, notify }:
           </div>
         </div>
       ) : (
-        <button className="btn btn-primary" onClick={() => setForm({ name: '', icon: '💬', tags: '', skillIds: [] })}>＋ 新建频道</button>
+        <button className="btn btn-primary" onClick={() => setForm({ name: '', icon: '💬', tags: '', skillIds: [], defaultAgentId: 0 })}>＋ 新建频道</button>
       )}
     </Modal>
   );
