@@ -480,6 +480,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         task.cancel()
 
     app = FastAPI(title="Magnet Legion Workbench", version=__version__, lifespan=lifespan)
+    # PC/安卓壳是跨源请求（壳内 origin 与后端不同），必须放行 CORS，否则 App 连不上且无报错
+    from fastapi.middleware.cors import CORSMiddleware
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
+                       allow_headers=["*"])
     app.state.db = db
     app.state.subscribers: set[asyncio.Queue] = set()
 
