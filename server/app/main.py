@@ -298,6 +298,17 @@ def pub_agent(db: DB, r: dict) -> dict:
             "config_public": pub_config(jload(r["config"], {}))}
 
 
+def att_note(task) -> str:
+    atts = jload(task.get("attachments"), [])
+    if not atts:
+        return ""
+    lines = ["\n\n【任务附件】文件在工作台 NAS 的 data/uploads/ 下（桥/工人按此路径取，勿让用户重发）："]
+    for a in atts:
+        fname = str(a.get("url", "")).rsplit("/", 1)[-1]
+        lines.append(f"- {a.get('name')} -> uploads/{fname}（{a.get('size', 0)} 字节）")
+    return "\n".join(lines)
+
+
 def skill_text(db: "DB", task: dict, agent: dict) -> str:
     """成员挂载 + 频道挂载 + 任务临时勾选的技能正文，拼进系统提示。"""
     ids: list[int] = []
@@ -946,7 +957,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     await block_task(get_task(task_id),
                                      f"scope {scope!r} 不在预授权六类 {sorted(RELAY_SCOPES)}，不派发。")
                     return
-                ask = (task["body"] or task["title"] or "").strip()
+                ask = (task["body"] or task["title"] or "").strip() + att_note(task)
                 skill_ctx = skill_text(db, task, agent)
                 if skill_ctx:
                     ask += "\n" + skill_ctx
@@ -1063,7 +1074,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 if err:
                     await block_task(get_task(task_id), f"{agent['name']} {err}。")
                     return
-                intent = f"# {task['title']}\n\n{task['body']}" + skill_text(db, task, agent)
+                intent = f"# {task['title']}\n\n{task['body']}" + att_note(task) + skill_text(db, task, agent)
                 headers = {"Content-Type": "application/json"}
                 if secret:
                     headers["Authorization"] = f"Bearer {secret}"
