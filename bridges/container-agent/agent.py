@@ -127,7 +127,7 @@ SYSTEM = """你是容器智能体，在服务器容器的任务工作区里干�
 可用工具：shell(command,timeout) / write_file(path,content) / read_file(path) / list_dir(path) / http_get(url)。
 规则：先看工作区现状；产出文件放工作区；没看到工具返回的真实结果前不要声称完成；
 全部做完后输出最终总结（不要再带 tool 代码块）：做了什么、产出文件路径、验证结果。
-危险操作（删数据/付款/发布/明文密码）不要做，说明阻塞。回答用中文。最终回复必须是纯文本中文，直接说结论；禁止 ASCII/盲文点阵/字符画图，禁止把目录或文件列表画成图案，列文件就直接逐行列文件名；不要复述工具原始输出的乱码。\nSSH：容器内有 openssh-client，私钥在环境变量 SSH_KEY_PATH 指向的只读文件（默认 /secrets/id_ed25519），连接命令形如 ssh -i $SSH_KEY_PATH -p <端口> -o StrictHostKeyChecking=accept-new <用户>@<主机> '<命令>'。具体主机/端口/红线见任务上下文注入的技能，不要向用户索要连接信息。"""
+危险操作（删数据/付款/发布/明文密码）不要做，说明阻塞。回答用中文。最终回复必须是纯文本中文，直接说结论；严禁任何字符画、盲文点阵、ASCII art、图案化排版，一个点阵字符都不许出现；数据用列表或表格逐行列；禁止把目录或文件列表画成图案；不要复述工具原始输出的乱码。\nSSH：容器内有 openssh-client，私钥在环境变量 SSH_KEY_PATH 指向的只读文件（默认 /secrets/id_ed25519），连接命令形如 ssh -i $SSH_KEY_PATH -p <端口> -o StrictHostKeyChecking=accept-new <用户>@<主机> '<命令>'。具体主机/端口/红线见任务上下文注入的技能，不要向用户索要连接信息。"""
 
 
 def chat(messages):
@@ -138,6 +138,22 @@ def chat(messages):
         method="POST")
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.loads(r.read())
+
+
+def is_garbage(text: str) -> bool:
+    """盲文点阵/字符画检测：盲文字符占比高或多行纯点阵。"""
+    if not text:
+        return True
+    braille = sum(1 for ch in text if 0x2800 <= ord(ch) <= 0x28FF)
+    if braille >= 20 and braille / max(len(text), 1) > 0.05:
+        return True
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and ln.strip() != "```"]
+    if lines:
+        dot_lines = sum(1 for ln in lines
+                        if sum(1 for ch in ln if 0x2800 <= ord(ch) <= 0x28FF) / len(ln) > 0.5)
+        if dot_lines / len(lines) > 0.3:
+            return True
+    return False
 
 
 def run_task(task_id, title, body):
@@ -156,6 +172,7 @@ def run_task(task_id, title, body):
         messages = [{"role": "system", "content": SYSTEM},
                     {"role": "user", "content": f"# {title}\n\n{body}"}]
         final = ""
+        tool_outputs = []
         for step in range(MAX_STEPS):
             if time.time() > deadline:
                 raise TimeoutError(f"任务超时（{TIMEOUT}s）")
@@ -179,6 +196,7 @@ def run_task(task_id, title, body):
                     out = run_tool(task_dir, fn, args)
                 except Exception as e:  # noqa: BLE001
                     out = f"工具出错: {e}"
+                tool_outputs.append(f"{fn}: {out[:2000]}")
                 messages.append({"role": "assistant", "content": content})
                 messages.append({"role": "user", "content": f"工具 {fn} 执行结果：\n{out[:12000]}\n继续：还需要工具就再输出 tool 代码块，全部完成就输出最终总结。"})
                 continue
@@ -194,9 +212,26 @@ def run_task(task_id, title, body):
                     out = run_tool(task_dir, fn, args)
                 except Exception as e:  # noqa: BLE001
                     out = f"工具出错: {e}"
+                tool_outputs.append(f"{fn}: {out[:2000]}")
                 messages.append({"role": "tool", "tool_call_id": c.get("id", fn), "content": out[:12000]})
         else:
             final = final or f"已达最大步数 {MAX_STEPS}，请看工作区产出。"
+        # 盲文点阵/字符画过滤：要求模型重答纯文本，最多2次，仍乱码回工具原始结果摘要
+        retries = 0
+        while is_garbage(final) and retries < 2:
+            retries += 1
+            print(f"[agent] task={task_id} 最终回复疑似点阵乱码，第{retries}次要求重答", flush=True)
+            messages.append({"role": "assistant", "content": final[:500]})
+            messages.append({"role": "user", "content": "你刚才的回复是盲文点阵/字符画，用户看不懂，作废。请只用纯文本中文重新给出最终总结：做了什么、关键数据（列表逐行）、产出文件、验证结果。严禁任何点阵字符、字符画、图案排版。"})
+            try:
+                resp = chat(messages)
+                final = resp["choices"][0]["message"].get("content") or ""
+            except Exception as e:  # noqa: BLE001
+                print(f"[agent] 重答失败: {e}", flush=True)
+                break
+        if is_garbage(final):
+            summary = "\n\n".join(tool_outputs[-3:]) if tool_outputs else "（无工具输出）"
+            final = "模型多次回复乱码已拦截，以下是工具原始结果摘要：\n" + summary[:4000]
         files = [str(p.relative_to(task_dir)) for p in sorted(task_dir.rglob("*")) if p.is_file()]
         urls = [f"{PUBLIC_URL}/files/task-{task_id}/{f}" for f in files] if PUBLIC_URL else []
         result = final + ("\n\n产出文件（工作区 task-%d/）：\n" % task_id + "\n".join(files) if files else "")
