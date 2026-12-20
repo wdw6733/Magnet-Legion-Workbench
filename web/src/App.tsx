@@ -28,6 +28,9 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
+  const [selectedCheckId, setSelectedCheckId] = useState<number | null>(null);
+  const [dispatchTo, setDispatchTo] = useState(-1);
+  const autoSelChannelRef = useRef<number | null>(null);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillMgrOpen, setSkillMgrOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -131,6 +134,15 @@ export default function App() {
     if (auth === 'ready' && channelId != null) void loadFeed(channelId);
   }, [channelId, auth, loadFeed]);
 
+  /* ---------- 切频道自动选中本频道第一条未完成清单 ---------- */
+  useEffect(() => {
+    if (channelId == null || checklist.length === 0) return;
+    if (autoSelChannelRef.current === channelId) return;
+    autoSelChannelRef.current = channelId;
+    const first = checklist.find((c) => c.channel_id === channelId && c.status !== 'done');
+    setSelectedCheckId(first ? first.id : null);
+  }, [channelId, checklist]);
+
   /* ---------- 群聊自动滚到底 ---------- */
   const feedLen = feed.length;
   const lastFeedKey = feedLen ? `${feed[feedLen - 1].kind}-${feed[feedLen - 1].id}-${(feed[feedLen - 1] as Task).status || ''}` : '';
@@ -140,6 +152,17 @@ export default function App() {
   }, [lastFeedKey, channelId]);
 
   const channel = channels.find((c) => c.id === channelId) || null;
+  const selectedCheck = checklist.find((c) => c.id === selectedCheckId) || null;
+  const dispatchChecklist = async (item: ChecklistItem, agentId: number) => {
+    const targetChannelId = item.channel_id ?? channel?.id;
+    if (!targetChannelId) return notify('先选频道', true);
+    await api.createTask({ channel_id: targetChannelId, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''),
+      assign_mode: agentId > 0 ? 'mention' : 'auto',
+      agent_id: agentId > 0 ? agentId : undefined,
+      use_channel_default: agentId === -1 });
+    await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
+    notify('已下发为任务'); void loadAll();
+  };
   const checklistByChannel = useMemo(() => {
     const m = new Map<number, number>();
     for (const c of checklist) {
@@ -269,16 +292,9 @@ export default function App() {
             </span>
           </div>
           {!fold.checklist && (<ChecklistPanel agents={agents} channels={channels} channelId={channelId} items={checklist} notify={notify} onChanged={() => void loadAll()}
-            onDispatch={async (item, agentId) => {
-              const targetChannelId = item.channel_id ?? channel?.id;
-              if (!targetChannelId) return notify('先选频道', true);
-              await api.createTask({ channel_id: targetChannelId, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''),
-                assign_mode: agentId > 0 ? 'mention' : 'auto',
-                agent_id: agentId > 0 ? agentId : undefined,
-                use_channel_default: agentId === -1 });
-              await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
-              notify('已下发为任务'); void loadAll();
-            }} />)}
+            selectedId={selectedCheckId} dispatchTo={dispatchTo} setDispatchTo={setDispatchTo}
+            onSelect={(id) => { setSelectedCheckId(id); setSidebarOpen(false); }}
+            onDispatch={dispatchChecklist} />)}
           <div className="side-section-title">
             <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
             <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
@@ -348,11 +364,24 @@ export default function App() {
         </section>
 
         <div className="board-splitter" title="拖动调整左右宽度" onPointerDown={dragBoard} />
-        <aside className="board" style={{ width: boardW }}>
-          <div className="board-head">📊 任务进度 <span className="board-live">● 实时</span></div>
-          <TaskBoard tasks={allTasks} channels={channels} agents={agents}
-            onChanged={() => void loadAll()} notify={notify}
-            onJump={(cid) => { setChannelId(cid); void loadFeed(cid); }} />
+        <aside className={`board ${selectedCheck ? 'board-has-detail' : ''}`} style={{ width: boardW }}>
+          <div className="board-head">
+            <span>{selectedCheck ? '📌 常态任务详情' : '📊 任务进度'}</span>
+            {selectedCheck
+              ? <button className="link-btn" onClick={() => setSelectedCheckId(null)}>✕ 回任务看板</button>
+              : <span className="board-live">● 实时</span>}
+          </div>
+          {selectedCheck ? (
+            <ChecklistDetail item={selectedCheck} channels={channels} agents={agents}
+              siblings={checklist.filter((c) => c.channel_id != null && c.channel_id === selectedCheck.channel_id)}
+              dispatchTo={dispatchTo} setDispatchTo={setDispatchTo}
+              onSelect={setSelectedCheckId} onClose={() => setSelectedCheckId(null)}
+              onDispatch={dispatchChecklist} onChanged={() => void loadAll()} notify={notify} />
+          ) : (
+            <TaskBoard tasks={allTasks} channels={channels} agents={agents}
+              onChanged={() => void loadAll()} notify={notify}
+              onJump={(cid) => { setChannelId(cid); void loadFeed(cid); }} />
+          )}
         </aside>
       </div>
 
@@ -425,14 +454,14 @@ function TaskBoard({ tasks, channels, agents, onJump, onChanged, notify }: {
 }
 
 
-function ChecklistPanel({ agents, channels, channelId, items, notify, onChanged, onDispatch }: {
+function ChecklistPanel({ agents, channels, channelId, items, notify, onChanged, onDispatch, selectedId, onSelect, dispatchTo, setDispatchTo }: {
   agents: Agent[]; channels: Channel[]; channelId: number | null; items: ChecklistItem[];
   notify: (m: string, e?: boolean) => void;
   onChanged: () => void; onDispatch: (i: ChecklistItem, agentId: number) => Promise<void>;
+  selectedId: number | null; onSelect: (id: number) => void;
+  dispatchTo: number; setDispatchTo: (v: number) => void;
 }) {
   const [draft, setDraft] = useState('');
-  const [dispatchTo, setDispatchTo] = useState(-1);
-  const [openNote, setOpenNote] = useState<number | null>(null);
   const mine = items.filter((i) => i.channel_id != null && i.channel_id === channelId);
   const unassigned = items.filter((i) => i.channel_id == null);
   async function add() {
@@ -441,14 +470,12 @@ function ChecklistPanel({ agents, channels, channelId, items, notify, onChanged,
     catch (e) { notify(e instanceof Error ? e.message : '添加失败', true); }
   }
   const renderItem = (i: ChecklistItem) => (
-    <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''}`}>
+    <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''} ${i.id === selectedId ? 'check-selected' : ''}`}>
       <input type="checkbox" checked={i.status === 'done'}
         onChange={async (e) => { await api.updateChecklist(i.id, { status: e.target.checked ? 'done' : 'todo' }); onChanged(); }} />
-      <span className="check-title" title={i.note || (i.source ? `来源：${i.source}` : '')}
-        onClick={() => i.note && setOpenNote(openNote === i.id ? null : i.id)}
-        style={i.note ? { cursor: 'pointer' } : undefined}>
-        {i.status === 'doing' ? '🔄 ' : ''}{i.title}{i.note ? (openNote === i.id ? ' ▾' : ' ▸') : ''}
-        {openNote === i.id && i.note && <span className="check-note">{i.note}</span>}
+      <span className="check-title" title="点击在右侧看详情"
+        onClick={() => onSelect(i.id)} style={{ cursor: 'pointer' }}>
+        {i.status === 'doing' ? '🔄 ' : ''}{i.title}{i.note ? ' ▸' : ''}
       </span>
       <select className="check-channel" title="归属频道" value={i.channel_id ?? 0}
         onChange={async (e) => {
@@ -488,6 +515,110 @@ function ChecklistPanel({ agents, channels, channelId, items, notify, onChanged,
           onKeyDown={(e) => { if (e.key === 'Enter') void add(); }} />
         <button className="btn btn-sm" onClick={() => void add()}>加</button>
       </div>
+    </div>
+  );
+}
+
+
+/* ---------------- 常态清单详情卡 ---------------- */
+
+const NOTE_HEADINGS = ['背景', '状态', '规矩', '下一步', '目标', '范围', '交付物', '验收标准', '限制', '备注', '上下文', '进度', '问题', '来源'];
+
+function parseNote(note: string): { title: string; body: string }[] {
+  const sections: { title: string; body: string[] }[] = [];
+  let cur: { title: string; body: string[] } | null = null;
+  for (const raw of note.split('\n')) {
+    const line = raw.trim();
+    const bracket = line.match(/^【([^】]+)】\s*(.*)$/);
+    const md = line.match(/^#{1,3}\s+(.+)$/);
+    const plain = line.match(/^([^：:\s]{2,8})[：:]\s*(.*)$/);
+    let title = '';
+    let rest = '';
+    if (bracket) { title = bracket[1]; rest = bracket[2]; }
+    else if (md) { title = md[1].trim(); }
+    else if (plain && NOTE_HEADINGS.includes(plain[1])) { title = plain[1]; rest = plain[2]; }
+    if (title) {
+      cur = { title, body: rest ? [rest] : [] };
+      sections.push(cur);
+    } else if (line) {
+      if (!cur) { cur = { title: '上下文', body: [] }; sections.push(cur); }
+      cur.body.push(line);
+    }
+  }
+  return sections.map((x) => ({ title: x.title, body: x.body.join('\n') })).filter((x) => x.body || x.title !== '上下文');
+}
+
+function ChecklistDetail({ item, channels, agents, siblings, dispatchTo, setDispatchTo, onSelect, onClose, onDispatch, onChanged, notify }: {
+  item: ChecklistItem; channels: Channel[]; agents: Agent[]; siblings: ChecklistItem[];
+  dispatchTo: number; setDispatchTo: (v: number) => void;
+  onSelect: (id: number) => void; onClose: () => void;
+  onDispatch: (i: ChecklistItem, agentId: number) => Promise<void>;
+  onChanged: () => void; notify: (m: string, e?: boolean) => void;
+}) {
+  const ch = channels.find((c) => c.id === item.channel_id) || null;
+  const statusLabel = { todo: '待办', doing: '🔄 进行中', done: '✅ 已完成' }[item.status];
+  const sections = item.note ? parseNote(item.note) : [];
+  return (
+    <div className="board-body check-detail">
+      <h2 className="check-detail-title">{item.title}</h2>
+      <div className="check-detail-meta">
+        <span className="tag-chip">{ch ? `${ch.icon || '💬'} ${ch.name}` : '未归属'}</span>
+        <span className="tag-chip">{statusLabel}</span>
+        {item.source && <span className="tag-chip">来源：{item.source}</span>}
+      </div>
+      {sections.length > 0 ? sections.map((sec, idx) => (
+        <div key={idx} className="check-detail-sec">
+          <div className="check-detail-sec-title">{sec.title}</div>
+          <div className="check-detail-sec-body">{sec.body}</div>
+        </div>
+      )) : <div className="board-empty">暂无上下文记录。点「下发」派给成员，或在清单里补充背景。</div>}
+      <div className="check-detail-actions">
+        <label className="check-label">
+          <input type="checkbox" checked={item.status === 'done'}
+            onChange={async (e) => {
+              await api.updateChecklist(item.id, { status: e.target.checked ? 'done' : 'todo' });
+              notify(e.target.checked ? '已标记完成' : '已恢复待办'); onChanged();
+            }} />
+          标记完成
+        </label>
+        <label className="check-detail-field">归属频道
+          <select value={item.channel_id ?? 0}
+            onChange={async (e) => {
+              const v = Number(e.target.value);
+              await api.updateChecklist(item.id, { channel_id: v === 0 ? null : v });
+              onChanged();
+            }}>
+            <option value={0}>未归属</option>
+            {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </label>
+        <label className="check-detail-field">下发给
+          <select value={dispatchTo} onChange={(e) => setDispatchTo(Number(e.target.value))}>
+            <option value={-1}>跟随频道默认成员</option>
+            <option value={0}>自动认领</option>
+            {agents.filter((a) => a.enabled).map((a) => (
+              <option key={a.id} value={a.id}>{a.name}</option>
+            ))}
+          </select>
+        </label>
+        <button className="btn btn-primary" disabled={item.status === 'done'}
+          onClick={() => void onDispatch(item, dispatchTo)}>
+          {item.status === 'done' ? '已完成' : '📋 下发为任务'}
+        </button>
+        <button className="btn btn-ghost" onClick={onClose}>回任务看板</button>
+      </div>
+      {siblings.length > 1 && (
+        <div className="check-detail-siblings">
+          <div className="board-group-title">本频道清单（{siblings.length}）</div>
+          {siblings.map((sib) => (
+            <button key={sib.id}
+              className={`check-sibling ${sib.id === item.id ? 'check-sibling-on' : ''} ${sib.status === 'done' ? 'check-done' : ''}`}
+              onClick={() => onSelect(sib.id)}>
+              {sib.status === 'doing' ? '🔄 ' : sib.status === 'done' ? '✅ ' : '📌 '}{sib.title}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
