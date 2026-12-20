@@ -11,17 +11,6 @@ const ACTIVE_STATUSES = ['pending_approval', 'queued', 'claimed', 'running', 're
 
 export default function App() {
   const [auth, setAuth] = useState<AuthState>('checking');
-  const [boardW, setBoardW] = useState(() => Number(localStorage.getItem('legion-board-w')) || 560);
-  const dragBoard = (e: React.PointerEvent) => {
-    e.preventDefault();
-    const startX = e.clientX; const startW = boardW;
-    const move = (ev: PointerEvent) => {
-      const w = Math.min(Math.max(startW + (startX - ev.clientX), 300), window.innerWidth - 420);
-      setBoardW(w); localStorage.setItem('legion-board-w', String(w));
-    };
-    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
-    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
-  };
   const [channels, setChannels] = useState<Channel[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [feed, setFeed] = useState<FeedItem[]>([]);
@@ -29,8 +18,9 @@ export default function App() {
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
   const [selectedCheckId, setSelectedCheckId] = useState<number | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
   const [dispatchTo, setDispatchTo] = useState(-1);
-  const autoSelChannelRef = useRef<number | null>(null);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillMgrOpen, setSkillMgrOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -134,14 +124,6 @@ export default function App() {
     if (auth === 'ready' && channelId != null) void loadFeed(channelId);
   }, [channelId, auth, loadFeed]);
 
-  /* ---------- 切频道自动选中本频道第一条未完成清单 ---------- */
-  useEffect(() => {
-    if (channelId == null || checklist.length === 0) return;
-    if (autoSelChannelRef.current === channelId) return;
-    autoSelChannelRef.current = channelId;
-    const first = checklist.find((c) => c.channel_id === channelId && c.status !== 'done');
-    setSelectedCheckId(first ? first.id : null);
-  }, [channelId, checklist]);
 
   /* ---------- 群聊自动滚到底 ---------- */
   const feedLen = feed.length;
@@ -153,6 +135,7 @@ export default function App() {
 
   const channel = channels.find((c) => c.id === channelId) || null;
   const selectedCheck = checklist.find((c) => c.id === selectedCheckId) || null;
+  const selectedTask = allTasks.find((t) => t.id === selectedTaskId) || null;
   const dispatchChecklist = async (item: ChecklistItem, agentId: number) => {
     const targetChannelId = item.channel_id ?? channel?.id;
     if (!targetChannelId) return notify('先选频道', true);
@@ -240,7 +223,7 @@ export default function App() {
                 }}
               >
                 <span className="channel-icon">{c.icon || '💬'}</span>
-                <span className="channel-name">{c.name}</span>
+                <span className="channel-name">{c.name}{c.default_agent_id ? <span className="channel-default">默认：{agents.find((a) => a.id === c.default_agent_id)?.name || c.default_agent_id}</span> : null}</span>
                 {(checklistByChannel.get(c.id) || 0) > 0 && (
                   <span className="channel-check-badge" title="本频道常态清单待办">📌{checklistByChannel.get(c.id)}</span>
                 )}
@@ -282,7 +265,7 @@ export default function App() {
           </div>)}
 
           <div className="side-section-title">
-            <button className="fold-btn" onClick={() => toggleFold('checklist')}>{fold.checklist ? '▸' : '▾'} 📌 常态清单{channel ? `·${channel.name}` : ''}（{checklist.filter((c) => c.status !== 'done' && (c.channel_id == null || c.channel_id === channelId)).length} 待办）</button>
+            <span>📌 常态清单（{checklist.filter((c) => c.status !== 'done').length} 待办 · 已进看板）</span>
             <span>
               <button className="link-btn" onClick={async () => {
                 if (!window.confirm('清空常态清单（进行中的保留）？')) return;
@@ -291,10 +274,6 @@ export default function App() {
               <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
             </span>
           </div>
-          {!fold.checklist && (<ChecklistPanel agents={agents} channels={channels} channelId={channelId} items={checklist} notify={notify} onChanged={() => void loadAll()}
-            selectedId={selectedCheckId} dispatchTo={dispatchTo} setDispatchTo={setDispatchTo}
-            onSelect={(id) => { setSelectedCheckId(id); setSidebarOpen(false); }}
-            onDispatch={dispatchChecklist} />)}
           <div className="side-section-title">
             <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
             <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
@@ -302,19 +281,18 @@ export default function App() {
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
-        {/* ---------- 中间：群聊流 ---------- */}
-        <section className="chat">
+        {/* ---------- 中间：看板 ---------- */}
+        <section className="kanban-wrap">
           <div className="chat-head">
             <span className="chat-title">{channel ? `${channel.icon || '💬'} ${channel.name}` : '选择频道'}</span>
             {channel?.default_agent_id ? (
               <span className="chat-tags">默认成员：<span className="tag-chip">{agents.find((a) => a.id === channel.default_agent_id)?.name || channel.default_agent_id}</span></span>
             ) : null}
             {channel?.default_tags && channel.default_tags.length > 0 && (
-              <span className="chat-tags">
-                默认能力：{channel.default_tags.map((t) => <span key={t} className="tag-chip">{t}</span>)}
-              </span>
+              <span className="chat-tags">默认能力：{channel.default_tags.map((t) => <span key={t} className="tag-chip">{t}</span>)}</span>
             )}
             <span className="chat-conn">{sseOn ? '● 实时' : '○ 轮询兜底'}</span>
+            <button className="btn btn-ghost btn-sm" onClick={() => setChatOpen((v) => !v)}>{chatOpen ? '收起消息' : '💬 频道消息'}</button>
             {channel && (
               <button className="btn btn-ghost btn-sm" title="清空本频道消息与已结束任务（执行中的保留）"
                 onClick={async () => {
@@ -324,66 +302,57 @@ export default function App() {
                 }}>🧹 清屏</button>
             )}
           </div>
-
-          <div className="feed" ref={feedRef}>
-            {statusFilter && (
-              <div className="filter-bar">只看「{{ done: '今日完成', running: '运行中', queued: '排队', pending_approval: '待审批' }[statusFilter] || statusFilter}」任务
-                <button className="link-btn" onClick={() => setStatusFilter('')}>清除筛选 ✕</button>
+          {channel && <Composer channel={channel} agents={agents} notify={notify} onSent={() => void loadAll()} />}
+          {statusFilter && (
+            <div className="filter-bar">只看「{{ done: '今日完成', running: '运行中', queued: '排队', pending_approval: '待审批' }[statusFilter] || statusFilter}」任务
+              <button className="link-btn" onClick={() => setStatusFilter('')}>清除筛选 ✕</button>
+            </div>
+          )}
+          <Kanban channelId={channelId} checklist={checklist} tasks={allTasks} agents={agents}
+            channel={channel} statusFilter={statusFilter} notify={notify}
+            onChanged={() => void loadAll()}
+            onOpenCheck={(id) => { setSelectedCheckId(id); setSelectedTaskId(null); }}
+            onOpenTask={(id) => { setSelectedTaskId(id); setSelectedCheckId(null); }} />
+          {chatOpen && (
+            <div className="chat-drawer">
+              <div className="chat-drawer-head"><span>💬 {channel?.name} 消息</span>
+                <button className="icon-btn" onClick={() => setChatOpen(false)}>✕</button></div>
+              <div className="feed chat-drawer-feed" ref={feedRef}>
+                {feed.map((item) => item.kind === 'message'
+                  ? <MessageRow key={`m-${item.id}`} item={item} />
+                  : <div key={`t-${item.id}`} className="feed-task-line">
+                      <span className="feed-task-badge">📋 任务 #{item.id}</span>
+                      <span className="feed-task-title">{item.title}</span>
+                      <span className="feed-task-meta">{item.agent_name ? `→ ${item.agent_name}` : ''}</span>
+                    </div>)}
+                {feed.length === 0 && <div className="empty-hint">暂无消息</div>}
               </div>
-            )}
-            {feed.filter((item) => !statusFilter || (item.kind === 'task' && (statusFilter === 'running'
-              ? ['claimed', 'running'].includes(item.status)
-              : item.status === statusFilter))).map((item) =>
-              item.kind === 'message' ? (
-                <MessageRow key={`m-${item.id}`} item={item} />
-              ) : (
-                <div key={`t-${item.id}`} className="feed-task-line">
-                  <span className="feed-task-badge">📋 任务 #{item.id}</span>
-                  <span className="feed-task-title">{item.title}</span>
-                  <span className="feed-task-meta">{item.agent_name ? `→ ${item.agent_name}` : ''} · 产出看右侧 →</span>
-                </div>
-              ),
-            )}
-            {feed.length === 0 && (
-              <div className="empty-feed">
-                <div className="empty-feed-icon">⚔</div>
-                <p>军团待命。总领导，在下方下发第一个任务——</p>
-                <p className="empty-feed-sub">切到「发任务」，智能体会按角色与能力自动认领；也可以 @ 指定某位成员。</p>
-              </div>
-            )}
-          </div>
-
-          {channel && (
-            <Composer
-              channel={channel}
-              agents={agents}
-              notify={notify}
-              onSent={() => void loadAll()}
-            />
+            </div>
           )}
         </section>
-
-        <div className="board-splitter" title="拖动调整左右宽度" onPointerDown={dragBoard} />
-        <aside className={`board ${selectedCheck ? 'board-has-detail' : ''}`} style={{ width: boardW }}>
-          <div className="board-head">
-            <span>{selectedCheck ? '📌 常态任务详情' : '📊 任务进度'}</span>
-            {selectedCheck
-              ? <button className="link-btn" onClick={() => setSelectedCheckId(null)}>✕ 回任务看板</button>
-              : <span className="board-live">● 实时</span>}
-          </div>
-          {selectedCheck ? (
-            <ChecklistDetail item={selectedCheck} channels={channels} agents={agents}
-              siblings={checklist.filter((c) => c.channel_id != null && c.channel_id === selectedCheck.channel_id)}
-              dispatchTo={dispatchTo} setDispatchTo={setDispatchTo}
-              onSelect={setSelectedCheckId} onClose={() => setSelectedCheckId(null)}
-              onDispatch={dispatchChecklist} onChanged={() => void loadAll()} notify={notify} />
-          ) : (
-            <TaskBoard tasks={allTasks} channels={channels} agents={agents}
-              onChanged={() => void loadAll()} notify={notify}
-              onJump={(cid) => { setChannelId(cid); void loadFeed(cid); }} />
-          )}
-        </aside>
       </div>
+
+      {(selectedCheck || selectedTask) && (
+        <div className="detail-mask" onClick={() => { setSelectedCheckId(null); setSelectedTaskId(null); }}>
+          <aside className="detail-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="board-head">
+              <span>{selectedCheck ? '📌 常态任务详情' : `📋 任务 #${selectedTask?.id} 详情`}</span>
+              <button className="icon-btn" onClick={() => { setSelectedCheckId(null); setSelectedTaskId(null); }}>✕</button>
+            </div>
+            {selectedCheck ? (
+              <ChecklistDetail item={selectedCheck} channels={channels} agents={agents}
+                siblings={checklist.filter((c) => c.channel_id != null && c.channel_id === selectedCheck.channel_id)}
+                dispatchTo={dispatchTo} setDispatchTo={setDispatchTo}
+                onSelect={setSelectedCheckId} onClose={() => setSelectedCheckId(null)}
+                onDispatch={dispatchChecklist} onChanged={() => void loadAll()} notify={notify} />
+            ) : selectedTask ? (
+              <div className="board-body">
+                <TaskCard task={selectedTask} agents={agents} onChanged={() => void loadAll()} notify={notify} />
+              </div>
+            ) : null}
+          </aside>
+        </div>
+      )}
 
       {channelMgrOpen && (
         <ChannelManager channels={channels} skills={skills} agents={agents} onClose={() => setChannelMgrOpen(false)} onChanged={() => void loadAll()} notify={notify} />
@@ -416,109 +385,94 @@ export default function App() {
 }
 
 
-const BOARD_GROUPS: { key: string; label: string; statuses: string[] }[] = [
-  { key: 'approval', label: '⏳ 待审批', statuses: ['pending_approval'] },
-  { key: 'running', label: '🔄 运行中', statuses: ['claimed', 'running'] },
-  { key: 'queued', label: '🕐 排队', statuses: ['queued'] },
-  { key: 'review', label: '👀 待验收', statuses: ['review'] },
-  { key: 'blocked', label: '⚠ 阻塞/失败', statuses: ['blocked', 'failed'] },
-  { key: 'done', label: '✅ 已完成', statuses: ['done', 'cancelled'] },
-];
+/* ---------------- 看板 ---------------- */
 
-function TaskBoard({ tasks, channels, agents, onJump, onChanged, notify }: {
-  tasks: Task[]; channels: Channel[]; agents: Agent[];
-  onJump: (cid: number) => void; onChanged: () => void;
-  notify: (m: string, e?: boolean) => void;
+type KanbanCol = 'todo' | 'doing' | 'review' | 'done';
+const COLS: { key: KanbanCol; label: string }[] = [
+  { key: 'todo', label: '📌 待办' },
+  { key: 'doing', label: '🔄 进行中' },
+  { key: 'review', label: '👀 待验收' },
+  { key: 'done', label: '✅ 已完成' },
+];
+function taskCol(t: Task): KanbanCol {
+  if (['queued', 'pending_approval', 'blocked', 'failed'].includes(t.status)) return 'todo';
+  if (['claimed', 'running'].includes(t.status)) return 'doing';
+  if (t.status === 'review') return 'review';
+  return 'done';
+}
+const TASK_BADGE: Record<string, string> = {
+  pending_approval: '⏳ 待审批', queued: '🕐 排队', claimed: '已认领', running: '执行中',
+  review: '待验收', done: '已完成', blocked: '⚠ 阻塞', failed: '⚠ 失败', cancelled: '已取消',
+};
+
+function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, notify, onChanged, onOpenCheck, onOpenTask }: {
+  channelId: number | null; checklist: ChecklistItem[]; tasks: Task[]; agents: Agent[];
+  channel: Channel | null; statusFilter: string;
+  notify: (m: string, e?: boolean) => void; onChanged: () => void;
+  onOpenCheck: (id: number) => void; onOpenTask: (id: number) => void;
 }) {
-  const sorted = [...tasks].sort((a, b) => b.id - a.id);
-  if (sorted.length === 0) return <div className="board-empty">暂无任务，下发后产出和进度在这里实时显示</div>;
+  const [draft, setDraft] = useState('');
+  const checks = checklist.filter((c) => c.channel_id === channelId || c.channel_id == null);
+  const mine = tasks.filter((t) => t.channel_id === channelId)
+    .filter((t) => !statusFilter || (statusFilter === 'running'
+      ? ['claimed', 'running'].includes(t.status) : t.status === statusFilter))
+    .sort((a, b) => b.id - a.id);
+  const defaultName = channel?.default_agent_id
+    ? agents.find((a) => a.id === channel.default_agent_id)?.name : null;
+  async function add() {
+    if (!draft.trim()) return;
+    try { await api.addChecklist(draft.trim(), channelId); setDraft(''); onChanged(); }
+    catch (e) { notify(e instanceof Error ? e.message : '添加失败', true); }
+  }
   return (
-    <div className="board-body">
-      {BOARD_GROUPS.map((g) => {
-        const items = sorted.filter((t) => g.statuses.includes(t.status)).slice(0, g.key === 'done' ? 10 : 30);
-        if (items.length === 0) return null;
+    <div className="kanban">
+      {COLS.map((col) => {
+        const colChecks = checks.filter((c) =>
+          col.key === 'todo' ? c.status === 'todo' : col.key === 'doing' ? c.status === 'doing'
+          : col.key === 'done' ? c.status === 'done' : false);
+        const colTasks = mine.filter((t) => taskCol(t) === col.key).slice(0, col.key === 'done' ? 20 : 50);
         return (
-          <div key={g.key} className="board-group">
-            <div className="board-group-title">{g.label} <span>{items.length}</span></div>
-            {items.map((t) => (
-              <div key={t.id} className="board-card" onDoubleClick={() => onJump(t.channel_id)}>
-                <div className="board-card-channel">{channels.find((c) => c.id === t.channel_id)?.name || ''}</div>
-                <TaskCard task={t} agents={agents} onChanged={onChanged} notify={notify} />
-              </div>
-            ))}
+          <div key={col.key} className={`kanban-col kanban-${col.key}`}>
+            <div className="kanban-col-head">{col.label}<span>{colChecks.length + colTasks.length}</span></div>
+            <div className="kanban-col-body">
+              {colTasks.map((t) => (
+                <button key={`t${t.id}`} className={`kcard ${['blocked', 'failed'].includes(t.status) ? 'kcard-bad' : ''}`}
+                  onClick={() => onOpenTask(t.id)}>
+                  <span className="kcard-title">#{t.id} {t.title}</span>
+                  <span className="kcard-meta">
+                    <span className="badge st-queued">{TASK_BADGE[t.status] || t.status}</span>
+                    <span>{t.agent_name || '未认领'}</span>
+                    {t.priority != null && t.priority !== '' && <span>优先级 {String(t.priority)}</span>}
+                    <span>{fmtTime(t.updated_at || t.created_at)}</span>
+                  </span>
+                </button>
+              ))}
+              {colChecks.map((c) => (
+                <button key={`c${c.id}`} className="kcard kcard-check" onClick={() => onOpenCheck(c.id)}>
+                  <span className="kcard-title">📌 {c.title}</span>
+                  <span className="kcard-meta">
+                    <span className="badge st-claimed">常态清单</span>
+                    <span>{defaultName ? `默认：${defaultName}` : '未下发'}</span>
+                    {c.channel_id == null && <span>未归属</span>}
+                    <span>{fmtTime(c.created_at)}</span>
+                  </span>
+                </button>
+              ))}
+              {colChecks.length + colTasks.length === 0 && <div className="kanban-empty">空</div>}
+              {col.key === 'todo' && (
+                <div className="check-add">
+                  <input value={draft} placeholder="加一条待办…" onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') void add(); }} />
+                  <button className="btn btn-sm" onClick={() => void add()}>加</button>
+                </div>
+              )}
+            </div>
           </div>
         );
       })}
     </div>
   );
 }
-
-
-function ChecklistPanel({ agents, channels, channelId, items, notify, onChanged, onDispatch, selectedId, onSelect, dispatchTo, setDispatchTo }: {
-  agents: Agent[]; channels: Channel[]; channelId: number | null; items: ChecklistItem[];
-  notify: (m: string, e?: boolean) => void;
-  onChanged: () => void; onDispatch: (i: ChecklistItem, agentId: number) => Promise<void>;
-  selectedId: number | null; onSelect: (id: number) => void;
-  dispatchTo: number; setDispatchTo: (v: number) => void;
-}) {
-  const [draft, setDraft] = useState('');
-  const mine = items.filter((i) => i.channel_id != null && i.channel_id === channelId);
-  const unassigned = items.filter((i) => i.channel_id == null);
-  async function add() {
-    if (!draft.trim()) return;
-    try { await api.addChecklist(draft.trim(), channelId); setDraft(''); onChanged(); }
-    catch (e) { notify(e instanceof Error ? e.message : '添加失败', true); }
-  }
-  const renderItem = (i: ChecklistItem) => (
-    <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''} ${i.id === selectedId ? 'check-selected' : ''}`}>
-      <input type="checkbox" checked={i.status === 'done'}
-        onChange={async (e) => { await api.updateChecklist(i.id, { status: e.target.checked ? 'done' : 'todo' }); onChanged(); }} />
-      <span className="check-title" title="点击在右侧看详情"
-        onClick={() => onSelect(i.id)} style={{ cursor: 'pointer' }}>
-        {i.status === 'doing' ? '🔄 ' : ''}{i.title}{i.note ? ' ▸' : ''}
-      </span>
-      <select className="check-channel" title="归属频道" value={i.channel_id ?? 0}
-        onChange={async (e) => {
-          const v = Number(e.target.value);
-          await api.updateChecklist(i.id, { channel_id: v === 0 ? null : v });
-          onChanged();
-        }}>
-        <option value={0}>未归属</option>
-        {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-      </select>
-      {i.status !== 'done' && <button className="link-btn" title="下发为任务" onClick={() => void onDispatch(i, dispatchTo)}>下发</button>}
-      <button className="link-btn check-del" title="删除"
-        onClick={async () => { await api.deleteChecklist(i.id); onChanged(); }}>✕</button>
-    </div>
-  );
-  return (
-    <div className="checklist">
-      <label className="check-dispatch-to">下发给
-        <select value={dispatchTo} onChange={(e) => setDispatchTo(Number(e.target.value))}>
-          <option value={-1}>跟随频道默认成员</option>
-          <option value={0}>自动认领</option>
-          {agents.filter((a) => a.enabled).map((a) => (
-            <option key={a.id} value={a.id}>{a.name}</option>
-          ))}
-        </select>
-      </label>
-      {mine.map(renderItem)}
-      {mine.length === 0 && <div className="empty-hint">本频道暂无清单，下面加一条或点「导入」</div>}
-      {unassigned.length > 0 && (
-        <>
-          <div className="check-section">未归属（{unassigned.length}）· 用每条右侧下拉划分到频道</div>
-          {unassigned.map(renderItem)}
-        </>
-      )}
-      <div className="check-add">
-        <input value={draft} placeholder="加一条到本频道清单…" onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') void add(); }} />
-        <button className="btn btn-sm" onClick={() => void add()}>加</button>
-      </div>
-    </div>
-  );
-}
-
 
 /* ---------------- 常态清单详情卡 ---------------- */
 
