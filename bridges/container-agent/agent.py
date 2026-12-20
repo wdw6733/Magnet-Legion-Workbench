@@ -114,8 +114,14 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
 ]
 
-SYSTEM = """你是容器智能体，在 NAS 容器的任务工作区里干活。用工具完成任务，不要只给方案。
-规则：先看工作区现状；产出文件放工作区；完成后用一句话总结做了什么、产出文件路径、验证结果。
+SYSTEM = """你是容器智能体，在服务器容器的任务工作区里干活。必须用工具真执行，不要只给方案，不要编造结果。
+调用工具的方法：输出一个代码块，格式严格如下（一次一个，执行结果会回给你再继续）：
+```tool
+{"name": "shell", "args": {"command": "ls -la"}}
+```
+可用工具：shell(command,timeout) / write_file(path,content) / read_file(path) / list_dir(path) / http_get(url)。
+规则：先看工作区现状；产出文件放工作区；没看到工具返回的真实结果前不要声称完成；
+全部做完后输出最终总结（不要再带 tool 代码块）：做了什么、产出文件路径、验证结果。
 危险操作（删数据/付款/发布/明文密码）不要做，说明阻塞。回答用中文。"""
 
 
@@ -152,8 +158,25 @@ def run_task(task_id, title, body):
             msg = resp["choices"][0]["message"]
             calls = msg.get("tool_calls") or []
             if not calls:
-                final = msg.get("content") or ""
-                break
+                content = msg.get("content") or ""
+                m = re.search(r"```tool\s*(\{.*?\})\s*```", content, re.S)
+                if not m:
+                    final = content
+                    break
+                try:
+                    spec = json.loads(m.group(1))
+                except Exception:
+                    final = content
+                    break
+                fn, args = spec.get("name", ""), spec.get("args") or {}
+                callback(task_id, "progress", {"stage": f"步骤{step + 1}", "log": f"{fn}: {str(args)[:160]}"})
+                try:
+                    out = run_tool(task_dir, fn, args)
+                except Exception as e:  # noqa: BLE001
+                    out = f"工具出错: {e}"
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content": f"工具 {fn} 执行结果：\n{out[:12000]}\n继续：还需要工具就再输出 tool 代码块，全部完成就输出最终总结。"})
+                continue
             messages.append(msg)
             for c in calls:
                 fn = c["function"]["name"]
