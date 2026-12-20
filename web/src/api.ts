@@ -71,6 +71,16 @@ export interface Skill {
   id: number; name: string; description?: string; content?: string;
 }
 
+export interface MemoryItem {
+  id: number; title: string; content?: string;
+  source_task_id?: number | null; channel_id?: number | null; created_at?: string;
+}
+
+export interface PlanItem {
+  title: string; body?: string; assignee_hint?: string; acceptance?: string;
+  agent_id?: number | null;
+}
+
 export interface ChecklistItem {
   id: number; title: string; note?: string; status: 'todo' | 'doing' | 'done';
   source?: string; channel_id?: number | null; created_at?: string;
@@ -163,7 +173,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(init?.headers as Record<string, string> | undefined),
@@ -172,7 +182,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) headers.Authorization = `Bearer ${token}`;
   let resp: Response;
   try {
-    resp = await fetch(`${apiBase()}${path}`, { ...init, headers, signal: AbortSignal.timeout(10000) });
+    const { timeoutMs, ...rest } = init || {};
+    resp = await fetch(`${apiBase()}${path}`, { ...rest, headers, signal: AbortSignal.timeout(timeoutMs ?? 10000) });
   } catch {
     throw new ApiError(0, '连不上后端，请检查后端地址与网络');
   }
@@ -279,6 +290,25 @@ export const api = {
   deleteTask: (id: number) => del<void>(`/tasks/${id}`),
   review: (id: number, action: 'accept' | 'return', opinion?: string) =>
     post<Task>(`/tasks/${id}/review`, { action, opinion }),
+
+  // 幕僚长：给目标拆解（模型调用慢，长超时）+ 确认批量派发
+  plan: (body: { goal: string; channel_id?: number; agent_id?: number }) =>
+    request<{ goal: string; channel_id?: number; planner: { id: number; name: string }; items: PlanItem[] }>(
+      '/plan', { method: 'POST', body: JSON.stringify(body), timeoutMs: 200000 }),
+  planConfirm: (body: { channel_id: number; goal?: string; items: PlanItem[] }) =>
+    post<{ created: number; tasks: Task[] }>('/plan/confirm', body),
+
+  // 公司记忆
+  memories: (params?: { channel_id?: number; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.channel_id != null) qs.set('channel_id', String(params.channel_id));
+    if (params?.q) qs.set('q', params.q);
+    const s = qs.toString();
+    return request<MemoryItem[]>(`/memories${s ? `?${s}` : ''}`);
+  },
+  createMemory: (body: { title: string; content?: string; channel_id?: number | null }) =>
+    post<MemoryItem>('/memories', body),
+  deleteMemory: (id: number) => del<{ ok: boolean }>(`/memories/${id}`),
 };
 
 export interface SseHandlers {

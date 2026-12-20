@@ -190,6 +190,9 @@ CREATE TABLE IF NOT EXISTS checklist(
 CREATE TABLE IF NOT EXISTS task_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
   kind TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT);
+CREATE TABLE IF NOT EXISTS memories(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT DEFAULT '',
+  source_task_id INTEGER, channel_id INTEGER, created_at TEXT);
 """
 
 
@@ -304,7 +307,7 @@ def pub_channel(r: dict) -> dict:
 
 
 def pub_config(config: dict) -> dict:
-    """config_public：保留 secret_ref 引用名，剔除任何疑似密钥值字段。"""
+    """config_public：保留 secret_ref 引用名与 memory 私有记忆（非密钥），剔除任何疑似密钥值字段。"""
     out = {}
     for k, v in (config or {}).items():
         lk = k.lower()
@@ -357,7 +360,117 @@ def skill_text(db: "DB", task: dict, agent: dict) -> str:
         r = db.one("SELECT name,content FROM skills WHERE id=?", (sid,))
         if r and (r["content"] or "").strip():
             parts.append(f"\n\n【技能：{r['name']}】\n{r['content'].strip()}")
+    # 员工私有记忆（config.memory）：只注入该成员自己的提示词
+    private = str(cfg.get("memory") or "").strip()
+    if private:
+        parts.append(f"\n\n【你的私有记忆】\n{private}")
+    # 公司记忆：本频道最近 5 条摘要，派单时自动带上
+    parts.append(memory_context_text(db, task["channel_id"]))
     return "".join(parts)
+
+
+def memory_context_text(db: "DB", channel_id: Optional[int], limit: int = 5) -> str:
+    """本频道最近 limit 条公司记忆摘要，拼进派单 prompt；无记忆返回空串。"""
+    if channel_id is None:
+        return ""
+    try:
+        rows = db.q("SELECT title,content FROM memories WHERE channel_id=? ORDER BY id DESC LIMIT ?",
+                    (channel_id, limit))
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    lines = ["\n\n【公司记忆（本频道最近，供参考，勿与本任务要求冲突）】"]
+    for r in reversed(rows):
+        body = (r["content"] or "").strip().replace("\n", " ")[:300]
+        lines.append(f"- {r['title']}：{body}" if body else f"- {r['title']}")
+    return "\n".join(lines)
+
+
+def record_task_memory(db: "DB", task: dict) -> Optional[int]:
+    """任务进入 done/review 时自动沉淀一条公司记忆（结果截断 1000 字）。
+
+    以 source_task_id 去重：同一任务重复进入 done/review 只更新同一条，不重复写。
+    """
+    result = (task.get("result") or "").strip()
+    if not result:
+        return None
+    content = result[:1000]
+    existing = db.one("SELECT id FROM memories WHERE source_task_id=?", (task["id"],))
+    if existing:
+        db.x("UPDATE memories SET title=?,content=?,channel_id=? WHERE id=?",
+             (task["title"], content, task["channel_id"], existing["id"]))
+        return existing["id"]
+    return db.x("INSERT INTO memories(title,content,source_task_id,channel_id,created_at)"
+                " VALUES(?,?,?,?,?)",
+                (task["title"], content, task["id"], task["channel_id"], now_iso()))
+
+
+def pub_memory(r: dict) -> dict:
+    return {"id": r["id"], "title": r["title"], "content": r["content"],
+            "source_task_id": r.get("source_task_id"), "channel_id": r.get("channel_id"),
+            "created_at": r["created_at"]}
+
+
+def _plan_item(raw: Any) -> Optional[dict]:
+    if isinstance(raw, str):
+        title = raw.strip()
+        return {"title": title[:80], "body": "", "assignee_hint": "", "acceptance": ""} if title else None
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or raw.get("name") or "").strip()
+    if not title:
+        return None
+    return {
+        "title": title[:80],
+        "body": str(raw.get("body") or raw.get("description") or raw.get("detail") or "").strip(),
+        "assignee_hint": str(raw.get("assignee_hint") or raw.get("assignee") or raw.get("agent") or "").strip(),
+        "acceptance": str(raw.get("acceptance") or raw.get("criteria") or "").strip(),
+    }
+
+
+def parse_plan_text(text: str) -> list[dict]:
+    """解析幕僚长拆解结果：优先 JSON 数组/对象，解析失败降级为按行拆。"""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    # 去掉 markdown 代码块围栏
+    fenced = _re_mod.search(r"```(?:json)?\s*(.*?)```", raw, _re_mod.DOTALL)
+    candidate = fenced.group(1).strip() if fenced else raw
+    for blob in (candidate, raw):
+        start = min([i for i in (blob.find("["), blob.find("{")) if i >= 0], default=-1)
+        if start < 0:
+            continue
+        end = max(blob.rfind("]"), blob.rfind("}"))
+        if end <= start:
+            continue
+        try:
+            data = json.loads(blob[start:end + 1])
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            data = data.get("items") or data.get("tasks") or data.get("subtasks") or []
+        if isinstance(data, list):
+            items = [it for it in (_plan_item(x) for x in data) if it]
+            if items:
+                return items[:20]
+    # 降级：按行拆（去列表符号/编号/标题行）
+    items = []
+    for line in raw.splitlines():
+        s = line.strip().strip("`")
+        s = _re_mod.sub(r"^#{1,6}\s+", "", s)
+        s = _re_mod.sub(r"^(?:[-*•·]|\d+[.)、])\s*", "", s)
+        s = _re_mod.sub(r"^\[[ xX]\]\s*", "", s).strip()
+        if not s or s in ("[", "]", "{", "}"):
+            continue
+        head, sep, rest = s.partition("：") if "：" in s else s.partition(":")
+        if sep and 0 < len(head.strip()) <= 30 and rest.strip():
+            items.append({"title": head.strip()[:80], "body": rest.strip(),
+                          "assignee_hint": "", "acceptance": ""})
+        else:
+            items.append({"title": s[:80], "body": s if len(s) > 80 else "",
+                          "assignee_hint": "", "acceptance": ""})
+    return items[:20]
 
 def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     agent_name = None
@@ -507,6 +620,28 @@ class CompleteIn(BaseModel):
 class ReasonIn(BaseModel):
     reason: str = ""
 
+class MemoryIn(BaseModel):
+    title: str
+    content: str = ""
+    channel_id: Optional[int] = None
+
+class PlanIn(BaseModel):
+    goal: str
+    channel_id: Optional[int] = None
+    agent_id: Optional[int] = None
+
+class PlanItemIn(BaseModel):
+    title: str
+    body: str = ""
+    assignee_hint: str = ""
+    acceptance: str = ""
+    agent_id: Optional[int] = None
+
+class PlanConfirmIn(BaseModel):
+    channel_id: int
+    goal: str = ""
+    items: list[PlanItemIn] = Field(default_factory=list)
+
 
 # ---------------------------------------------------------------- app factory
 def create_app(data_dir: Optional[str] = None) -> FastAPI:
@@ -583,6 +718,12 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         cols = ",".join(f"{k}=?" for k in fields)
         db.x(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
         r = get_task(task_id)
+        if fields.get("status") in ("done", "review"):
+            # 公司记忆自动沉淀（source_task_id 去重，重复进入只更新同一条）
+            try:
+                record_task_memory(db, r)
+            except Exception:
+                pass
         publish("task.updated", pub_task(db, r))
         return r
 
@@ -1504,8 +1645,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         text = f"{body.title}\n{body.body}".lower()
         return any(k.lower() in text for k in REDLINE_KEYWORDS)
 
-    @app.post("/api/tasks", dependencies=[Depends(require_auth)])
-    def create_task(body: TaskIn, bg: BackgroundTasks):
+    def create_task_internal(body: TaskIn, bg: BackgroundTasks):
         if not db.one("SELECT id FROM channels WHERE id=?", (body.channel_id,)):
             raise HTTPException(404, "channel not found")
         if body.assign_mode not in ("auto", "mention", "broadcast"):
@@ -1549,6 +1689,150 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             publish("approval.requested", pub_task(db, task))
             return pub_task(db, task)
         return pub_task(db, dispatch(task, bg))
+
+    @app.post("/api/tasks", dependencies=[Depends(require_auth)])
+    def create_task(body: TaskIn, bg: BackgroundTasks):
+        return create_task_internal(body, bg)
+
+    # ---------- 幕僚长：给目标拆解 ----------
+    @app.post("/api/plan", dependencies=[Depends(require_auth)])
+    async def plan_goal(body: PlanIn):
+        goal = (body.goal or "").strip()
+        if not goal:
+            raise HTTPException(400, "请先输入目标")
+        channel = None
+        if body.channel_id is not None:
+            channel = db.one("SELECT * FROM channels WHERE id=?", (body.channel_id,))
+            if not channel:
+                raise HTTPException(404, "channel not found")
+        agent = None
+        if body.agent_id:
+            agent = db.one("SELECT * FROM agents WHERE id=?", (body.agent_id,))
+            if not agent:
+                raise HTTPException(404, "拆解成员不存在")
+        elif channel and channel.get("default_agent_id"):
+            agent = db.one("SELECT * FROM agents WHERE id=? AND enabled=1",
+                           (channel["default_agent_id"],))
+        if agent is None:
+            agent = (db.one("SELECT * FROM agents WHERE enabled=1 AND adapter='openai_compatible'"
+                            " ORDER BY id LIMIT 1")
+                     or db.one("SELECT * FROM agents WHERE enabled=1 AND adapter='container_agent'"
+                               " ORDER BY id LIMIT 1")
+                     or db.one("SELECT * FROM agents WHERE enabled=1 ORDER BY id LIMIT 1"))
+        if agent is None:
+            raise HTTPException(400, "没有启用的成员可做拆解，请先在智能体管理里启用一个对话成员")
+        if agent["adapter"] != "openai_compatible":
+            raise HTTPException(
+                400, f"「{agent['name']}」是 {agent['adapter']} 类型，没有直连对话接口，"
+                     "幕僚长拆解请换一个对话成员（OpenAI 兼容 API）再试。")
+        config = jload(agent["config"], {})
+        base = norm_base(config.get("base_url") or "")
+        model = (config.get("models") or [config.get("model") or ""])[0]
+        if not base or not model:
+            raise HTTPException(400, f"「{agent['name']}」配置缺失：base_url/model 未配置，无法拆解。")
+        secret, err = secret_for(config)
+        if err:
+            raise HTTPException(400, f"「{agent['name']}」{err}。")
+        headers = {"Content-Type": "application/json"}
+        if secret:
+            headers["Authorization"] = f"Bearer {secret}"
+        members = db.q("SELECT name,role,tags FROM agents WHERE enabled=1 ORDER BY id")
+        member_lines = "\n".join(
+            f"- {m['name']}（{m['role'] or '成员'}；标签：{', '.join(jload(m['tags'], [])) or '无'}）"
+            for m in members) or "- （暂无启用成员）"
+        system = (
+            "你是公司幕僚长。把总领导给的目标拆解成可直接派发的子任务。"
+            "只输出一个 JSON 数组，不要任何解释、不要 markdown 代码块。"
+            '数组元素格式：{"title":"子任务标题","body":"具体要做什么、背景与范围",'
+            '"assignee_hint":"建议负责人（从成员名单里选名字，没有合适的留空）",'
+            '"acceptance":"验收标准（可核查的完成条件）"}。'
+            "拆 3-8 条，每条能独立交付、标题简短、正文具体、验收标准可核查。")
+        user = (f"目标：{goal}\n"
+                f"频道：{channel['name'] if channel else '总指挥'}\n"
+                f"可用成员：\n{member_lines}"
+                + memory_context_text(db, body.channel_id))
+        try:
+            async with httpx.AsyncClient(
+                    timeout=180, follow_redirects=True,
+                    verify=(False if config.get("insecure_tls") else tls_verify(base))) as client:
+                resp = await client.post(f"{base}/chat/completions", headers=headers, json={
+                    "model": model, "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user}]})
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"连接拆解成员「{agent['name']}」失败：{str(e)[:200]}")
+        if resp.status_code >= 400:
+            raise HTTPException(502, f"拆解成员上游 HTTP {resp.status_code}：{resp.text[:300]}")
+        try:
+            content = resp.json()["choices"][0]["message"]["content"]
+        except Exception:
+            raise HTTPException(502, f"拆解成员返回的不是预期 JSON：{resp.text[:200]}")
+        items = parse_plan_text(str(content or ""))
+        if not items:
+            items = [{"title": goal[:80], "body": goal, "assignee_hint": "", "acceptance": ""}]
+        enabled = db.q("SELECT id,name FROM agents WHERE enabled=1 ORDER BY id")
+        for it in items:
+            hint = it.get("assignee_hint") or ""
+            hit = next((a for a in enabled if a["name"] == hint), None) or \
+                next((a for a in enabled if hint and (hint in a["name"] or a["name"] in hint)), None)
+            it["agent_id"] = hit["id"] if hit else None
+        return {"goal": goal, "channel_id": body.channel_id,
+                "planner": {"id": agent["id"], "name": agent["name"]}, "items": items}
+
+    @app.post("/api/plan/confirm", dependencies=[Depends(require_auth)])
+    def plan_confirm(body: PlanConfirmIn, bg: BackgroundTasks):
+        if not db.one("SELECT id FROM channels WHERE id=?", (body.channel_id,)):
+            raise HTTPException(404, "channel not found")
+        items = [i for i in body.items if (i.title or "").strip()]
+        if not items:
+            raise HTTPException(400, "没有可派发的子任务（标题不能为空）")
+        created = []
+        for it in items[:20]:
+            text = (it.body or "").strip() or it.title.strip()
+            if (it.acceptance or "").strip():
+                text += f"\n\n【验收标准】\n{it.acceptance.strip()}"
+            if (body.goal or "").strip():
+                text += f"\n\n【所属目标】\n{body.goal.strip()}"
+            created.append(create_task_internal(TaskIn(
+                channel_id=body.channel_id, title=it.title.strip()[:80], body=text,
+                assign_mode="mention" if it.agent_id else "auto",
+                agent_id=it.agent_id or None,
+                use_channel_default=not it.agent_id), bg))
+        add_message(body.channel_id, "system", None, "系统",
+                    f"🎯 幕僚长已拆解目标并派发 {len(created)} 条子任务"
+                    + (f"：{body.goal.strip()[:80]}" if (body.goal or "").strip() else "。"))
+        return {"created": len(created), "tasks": created}
+
+    # ---------- 公司记忆 ----------
+    @app.get("/api/memories", dependencies=[Depends(require_auth)])
+    def list_memories(channel_id: Optional[int] = None, q: str = ""):
+        sql, args = "SELECT * FROM memories WHERE 1=1", []
+        if channel_id is not None:
+            sql += " AND channel_id=?"; args.append(channel_id)
+        if (q or "").strip():
+            sql += " AND (title LIKE ? OR content LIKE ?)"
+            args += [f"%{q.strip()}%", f"%{q.strip()}%"]
+        sql += " ORDER BY id DESC LIMIT 200"
+        return [pub_memory(r) for r in db.q(sql, tuple(args))]
+
+    @app.post("/api/memories", dependencies=[Depends(require_auth)])
+    def create_memory(body: MemoryIn):
+        if not (body.title or "").strip():
+            raise HTTPException(400, "记忆标题不能为空")
+        if body.channel_id is not None and not db.one(
+                "SELECT id FROM channels WHERE id=?", (body.channel_id,)):
+            raise HTTPException(404, "channel not found")
+        mid = db.x("INSERT INTO memories(title,content,source_task_id,channel_id,created_at)"
+                   " VALUES(?,?,NULL,?,?)",
+                   (body.title.strip(), (body.content or "").strip(), body.channel_id, now_iso()))
+        return pub_memory(db.one("SELECT * FROM memories WHERE id=?", (mid,)))
+
+    @app.delete("/api/memories/{mid}", dependencies=[Depends(require_auth)])
+    def delete_memory(mid: int):
+        if not db.one("SELECT id FROM memories WHERE id=?", (mid,)):
+            raise HTTPException(404, "memory not found")
+        db.x("DELETE FROM memories WHERE id=?", (mid,))
+        return {"ok": True}
 
     @app.get("/api/tasks", dependencies=[Depends(require_auth)])
     def list_tasks(status: str = "", channel_id: Optional[int] = None):

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type Attachment, type ChecklistItem, type Skill, type Channel, type FeedItem, type Stats, type Task,
+  ApiError, type Agent, type Attachment, type ChecklistItem, type MemoryItem, type PlanItem, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
 import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot } from './components';
 
@@ -24,6 +24,8 @@ export default function App() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillMgrOpen, setSkillMgrOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [planOpen, setPlanOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const [fold, setFold] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem('legion-fold') || '{}'); } catch { return {}; }
   });
@@ -309,6 +311,10 @@ export default function App() {
             <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
             <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
           </div>
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setMemoryOpen(true); setSidebarOpen(false); }}>🧠 公司记忆</button>
+            <button className="link-btn" onClick={() => { setMemoryOpen(true); setSidebarOpen(false); }}>查看</button>
+          </div>
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
@@ -323,6 +329,10 @@ export default function App() {
               <span className="chat-tags">默认能力：{channel.default_tags.map((t) => <span key={t} className="tag-chip">{t}</span>)}</span>
             )}
             <span className="chat-conn">{sseOn ? '● 实时' : '○ 轮询兜底'}</span>
+            {channel && (
+              <button className="btn btn-primary btn-sm" title="给目标，幕僚长拆解成子任务后确认派发"
+                onClick={() => setPlanOpen(true)}>🎯 给目标</button>
+            )}
             <button className="btn btn-ghost btn-sm" onClick={() => setChatOpen((v) => !v)}>{chatOpen ? '收起消息' : '💬 频道消息'}</button>
             {channel && (
               <button className="btn btn-ghost btn-sm" title="清空本频道消息与已结束任务（执行中的保留）"
@@ -405,6 +415,15 @@ export default function App() {
       {skillMgrOpen && (
         <SkillManager skills={skills} onClose={() => setSkillMgrOpen(false)}
           onChanged={() => void loadAll()} notify={notify} />
+      )}
+      {planOpen && channel && (
+        <PlanModal channel={channel} agents={agents} notify={notify}
+          onClose={() => setPlanOpen(false)}
+          onDone={() => { setPlanOpen(false); void loadAll(); }} />
+      )}
+      {memoryOpen && (
+        <MemoryModal channel={channel} channels={channels} notify={notify}
+          onClose={() => setMemoryOpen(false)} />
       )}
       {importOpen && (
         <ImportModal channels={channels} channelId={channelId} notify={notify}
@@ -641,6 +660,225 @@ function ChecklistDetail({ item, channels, agents, siblings, dispatchTo, setDisp
         </div>
       )}
     </div>
+  );
+}
+
+/* ---------------- 幕僚长：给目标 ---------------- */
+
+function PlanModal({ channel, agents, notify, onClose, onDone }: {
+  channel: Channel; agents: Agent[];
+  notify: (m: string, e?: boolean) => void; onClose: () => void; onDone: () => void;
+}) {
+  const enabled = agents.filter((a) => a.enabled);
+  const defaultPlanner =
+    (channel.default_agent_id && enabled.find((a) => a.id === channel.default_agent_id)?.id)
+    || enabled.find((a) => a.adapter === 'openai_compatible')?.id
+    || enabled.find((a) => a.adapter === 'container_agent')?.id
+    || enabled[0]?.id || 0;
+  const [goal, setGoal] = useState('');
+  const [plannerId, setPlannerId] = useState<number>(defaultPlanner);
+  const [items, setItems] = useState<PlanItem[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  async function decompose() {
+    if (!goal.trim()) return notify('先输入目标', true);
+    setBusy(true); setErr('');
+    try {
+      const r = await api.plan({ goal: goal.trim(), channel_id: channel.id, agent_id: plannerId || undefined });
+      setItems(r.items.length ? r.items : [{ title: goal.trim().slice(0, 80), body: goal.trim(), acceptance: '', agent_id: null }]);
+      notify(`幕僚长（${r.planner.name}）拆出 ${r.items.length} 条子任务，确认后再派发`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '拆解失败';
+      setErr(msg); notify(msg, true);
+    } finally { setBusy(false); }
+  }
+
+  async function confirm() {
+    const list = (items || []).filter((i) => i.title.trim());
+    if (!list.length) return notify('没有可派发的子任务（标题不能为空）', true);
+    setBusy(true); setErr('');
+    try {
+      const r = await api.planConfirm({ channel_id: channel.id, goal: goal.trim(), items: list });
+      notify(`已派发 ${r.created} 条子任务到「${channel.name}」看板`);
+      onDone();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '派发失败';
+      setErr(msg); notify(msg, true);
+    } finally { setBusy(false); }
+  }
+
+  const patch = (idx: number, p: Partial<PlanItem>) =>
+    setItems((v) => (v || []).map((it, i) => (i === idx ? { ...it, ...p } : it)));
+
+  return (
+    <Modal title="🎯 给目标 · 幕僚长拆解" onClose={onClose} wide>
+      <p className="modal-hint">输入目标，幕僚长拆成子任务；可改标题/正文/验收标准、选负责人、删行加行，确认后批量建卡派发到「{channel.name}」。</p>
+      <div className="opc-form">
+        <label>目标
+          <textarea rows={3} value={goal} autoFocus onChange={(e) => setGoal(e.target.value)}
+            placeholder="如：把工作台做成一人公司操作系统，先上幕僚长和公司记忆" />
+        </label>
+        <div className="form-row">
+          <label>拆解成员（幕僚长）
+            <select value={plannerId} onChange={(e) => setPlannerId(Number(e.target.value))}>
+              {enabled.length === 0 && <option value={0}>（无启用成员）</option>}
+              {enabled.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}{a.adapter === 'openai_compatible' ? '（对话）' : `（${a.adapter}，无直连）`}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button className="btn btn-primary opc-decompose" disabled={busy || !goal.trim()} onClick={() => void decompose()}>
+            {busy && !items ? '拆解中…' : items ? '重新拆解' : '🧭 拆解'}
+          </button>
+        </div>
+        {err && <div className="opc-err">{err}</div>}
+        {items && (
+          <>
+            <div className="opc-items">
+              {items.map((it, idx) => (
+                <div key={idx} className="opc-item">
+                  <div className="opc-item-head">
+                    <span className="opc-item-no">{idx + 1}</span>
+                    <input value={it.title} placeholder="子任务标题"
+                      onChange={(e) => patch(idx, { title: e.target.value })} />
+                    <select value={it.agent_id ?? 0}
+                      onChange={(e) => patch(idx, { agent_id: Number(e.target.value) || null })}>
+                      <option value={0}>自动认领{it.assignee_hint ? `（建议：${it.assignee_hint}）` : ''}</option>
+                      {enabled.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    </select>
+                    <button className="btn btn-sm btn-ghost-danger" title="删这一行"
+                      onClick={() => setItems((v) => (v || []).filter((_, i) => i !== idx))}>✕</button>
+                  </div>
+                  <textarea rows={2} value={it.body || ''} placeholder="正文：具体要做什么、背景与范围"
+                    onChange={(e) => patch(idx, { body: e.target.value })} />
+                  <input value={it.acceptance || ''} placeholder="验收标准：可核查的完成条件"
+                    onChange={(e) => patch(idx, { acceptance: e.target.value })} />
+                </div>
+              ))}
+            </div>
+            <button className="btn btn-ghost btn-sm" style={{ alignSelf: 'flex-start' }}
+              onClick={() => setItems((v) => [...(v || []), { title: '', body: '', acceptance: '', agent_id: null }])}>
+              ＋ 加一行
+            </button>
+          </>
+        )}
+      </div>
+      <div className="form-actions">
+        <button className="btn" onClick={onClose}>取消</button>
+        {items && (
+          <button className="btn btn-primary" disabled={busy} onClick={() => void confirm()}>
+            {busy ? '派发中…' : `确认派发 ${items.filter((i) => i.title.trim()).length} 条`}
+          </button>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/* ---------------- 公司记忆 ---------------- */
+
+function MemoryModal({ channel, channels, notify, onClose }: {
+  channel: Channel | null; channels: Channel[];
+  notify: (m: string, e?: boolean) => void; onClose: () => void;
+}) {
+  const [scope, setScope] = useState<'channel' | 'all'>(channel ? 'channel' : 'all');
+  const [q, setQ] = useState('');
+  const [list, setList] = useState<MemoryItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [title, setTitle] = useState('');
+  const [content, setContent] = useState('');
+  const [toChannel, setToChannel] = useState(!!channel);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setList(await api.memories({
+        channel_id: scope === 'channel' && channel ? channel.id : undefined,
+        q: q.trim() || undefined,
+      }));
+    } catch (e) { notify(e instanceof Error ? e.message : '加载记忆失败', true); }
+    finally { setLoading(false); }
+  }, [scope, channel, q, notify]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  async function add() {
+    if (!title.trim()) return notify('先填记忆标题', true);
+    try {
+      await api.createMemory({
+        title: title.trim(), content: content.trim(),
+        channel_id: toChannel && channel ? channel.id : null,
+      });
+      setTitle(''); setContent('');
+      notify('已存入公司记忆');
+      void load();
+    } catch (e) { notify(e instanceof Error ? e.message : '保存失败', true); }
+  }
+
+  const channelName = (id?: number | null) =>
+    id == null ? '全局' : channels.find((c) => c.id === id)?.name || `频道${id}`;
+
+  return (
+    <Modal title="🧠 公司记忆" onClose={onClose} wide>
+      <p className="modal-hint">任务完成/待验收时自动沉淀结果摘要；派单时按频道自动带最近 5 条。也可手动添加经验与规矩。</p>
+      <div className="opc-form">
+        <div className="form-row">
+          <label>范围
+            <select value={scope} onChange={(e) => setScope(e.target.value as 'channel' | 'all')}>
+              {channel && <option value="channel">本频道（{channel.name}）</option>}
+              <option value="all">全部</option>
+            </select>
+          </label>
+          <label>搜索
+            <input value={q} placeholder="搜标题或内容，回车搜索" onChange={(e) => setQ(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void load(); }} />
+          </label>
+          <button className="btn opc-decompose" onClick={() => void load()}>搜索</button>
+        </div>
+        <div className="opc-items opc-memories">
+          {loading && <div className="empty-hint">加载中…</div>}
+          {!loading && list.length === 0 && <div className="empty-hint">暂无记忆。任务完成后会自动沉淀，或在下方手动添加。</div>}
+          {list.map((m) => (
+            <div key={m.id} className="opc-item">
+              <div className="opc-item-head">
+                <span className="opc-memory-title">{m.title}</span>
+                <span className="tag-chip">{channelName(m.channel_id)}</span>
+                {m.source_task_id != null && <span className="tag-chip">任务 #{m.source_task_id}</span>}
+                <span className="opc-memory-time">{fmtTime(m.created_at)}</span>
+                <button className="btn btn-sm btn-ghost-danger" title="删除这条记忆"
+                  onClick={async () => {
+                    if (!window.confirm(`删除记忆「${m.title}」？`)) return;
+                    try { await api.deleteMemory(m.id); notify('已删除'); void load(); }
+                    catch (e) { notify(e instanceof Error ? e.message : '删除失败', true); }
+                  }}>✕</button>
+              </div>
+              {m.content && <div className="opc-memory-body">{m.content}</div>}
+            </div>
+          ))}
+        </div>
+        <div className="opc-add-memory">
+          <div className="check-detail-sec-title">手动添加</div>
+          <input value={title} placeholder="标题，如：交付规矩" onChange={(e) => setTitle(e.target.value)} />
+          <textarea rows={2} value={content} placeholder="内容：经验、规矩、结论…"
+            onChange={(e) => setContent(e.target.value)} />
+          <div className="form-row opc-add-row">
+            {channel && (
+              <label className="check-label">
+                <input type="checkbox" checked={toChannel} onChange={(e) => setToChannel(e.target.checked)} />
+                存到本频道（{channel.name}），不勾为全局
+              </label>
+            )}
+            <button className="btn btn-primary" onClick={() => void add()}>＋ 存入记忆</button>
+          </div>
+        </div>
+      </div>
+      <div className="form-actions">
+        <button className="btn" onClick={onClose}>关闭</button>
+      </div>
+    </Modal>
   );
 }
 

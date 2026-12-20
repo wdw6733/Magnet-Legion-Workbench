@@ -292,11 +292,12 @@ interface AgentForm {
   worker: string;
   scope: string;
   account: string;
+  memory: string;
 }
 
 const emptyForm = (): AgentForm => ({
   name: '', adapter: 'openai_compatible', role: '', tags: '', concurrency: 1, weight: 1,
-  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false, autoAccept: false, skillIds: [], worker: '', scope: 'general', account: '',
+  config: CONFIG_TEMPLATE.openai_compatible, baseUrl: '', apiKey: '', model: '', models: [], hasApiKey: false, duration: 10, size: '16:9', sizes: ['16:9'], insecureTls: false, autoAccept: false, skillIds: [], worker: '', scope: 'general', account: '', memory: '',
 });
 
 export function AgentManager({ agents, skills, onClose, onChanged, notify }: AgentManagerProps & { skills: Skill[] }) {
@@ -331,6 +332,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
       worker: String(a.config_public?.worker || ''),
       scope: String(a.config_public?.scope || 'general'),
       account: String(a.config_public?.account || ''),
+      memory: String(a.config_public?.memory || ''),
     });
     setModels([]);
   }
@@ -383,6 +385,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
       if (form.autoAccept) config.auto_accept = true;
       if (form.skillIds.length) config.skill_ids = form.skillIds;
     }
+    config.memory = form.memory.trim();
     const payload = {
       name: form.name.trim(),
       adapter: form.adapter,
@@ -499,6 +502,10 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
             </label>
             <label>角色说明<input value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} placeholder="如：视频创作与长任务，画面质量优先" /></label>
             <label>能力标签（逗号分隔）<input value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="video, 长任务, 文件" /></label>
+            <label>私有记忆（只注入该成员自己的提示词，如职责、偏好、长期规矩）
+              <textarea rows={3} value={form.memory} onChange={(e) => setForm({ ...form, memory: e.target.value })}
+                placeholder="如：我负责文案，偏好简洁中文；交付前先自查一遍。" />
+            </label>
             <label>挂载技能（该成员任务自动注入）</label>
             <SkillPicker skills={skills} value={form.skillIds} onChange={(v) => setForm({ ...form, skillIds: v })} />
             <div className="form-row">
