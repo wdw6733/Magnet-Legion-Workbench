@@ -108,6 +108,90 @@ export function Modal({ title, onClose, children, wide }: { title: string; onClo
   );
 }
 
+
+/* ---------------- Markdown 渲染（无依赖） ---------------- */
+
+function mdInline(text: string, keyBase: string): ReactNode[] {
+  const parts: ReactNode[] = [];
+  const re = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\[[^\]]+\]\([^)\s]+\)|\*[^*\n]+\*)/g;
+  let last = 0; let m: RegExpExecArray | null; let i = 0;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    const tok = m[0]; const k = `${keyBase}-${i++}`;
+    if (tok.startsWith('**') || tok.startsWith('__')) parts.push(<strong key={k}>{tok.slice(2, -2)}</strong>);
+    else if (tok.startsWith('`')) parts.push(<code key={k} className="md-code">{tok.slice(1, -1)}</code>);
+    else if (tok.startsWith('[')) {
+      const mm = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      parts.push(mm && /^https?:\/\//.test(mm[2])
+        ? <a key={k} href={mm[2]} target="_blank" rel="noreferrer">{mm[1]}</a> : tok);
+    } else parts.push(<em key={k}>{tok.slice(1, -1)}</em>);
+    last = m.index + tok.length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return parts;
+}
+
+export function Markdown({ text }: { text: string }) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const out: ReactNode[] = [];
+  let i = 0; let key = 0;
+  const cells = (row: string) => row.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    if (/^```/.test(line.trim())) {
+      const buf: string[] = []; i++;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) buf.push(lines[i++]);
+      i++;
+      out.push(<pre key={key++} className="md-pre">{buf.join('\n')}</pre>);
+      continue;
+    }
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if (h) {
+      const lvl = Math.min(h[1].length + 2, 6);
+      const Tag = `h${lvl}` as 'h3' | 'h4' | 'h5' | 'h6';
+      out.push(<Tag key={key++} className="md-h">{mdInline(h[2], `h${key}`)}</Tag>);
+      i++; continue;
+    }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { out.push(<hr key={key++} className="md-hr" />); i++; continue; }
+    // 表格：当前行含 | 且下一行是分隔行
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes('-')) {
+      const head = cells(line); i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) rows.push(cells(lines[i++]));
+      out.push(
+        <div key={key++} className="md-table-wrap"><table className="md-table">
+          <thead><tr>{head.map((c, j) => <th key={j}>{mdInline(c, `th${key}-${j}`)}</th>)}</tr></thead>
+          <tbody>{rows.map((r, ri) => <tr key={ri}>{head.map((_, j) => <td key={j}>{mdInline(r[j] || '', `td${key}-${ri}-${j}`)}</td>)}</tr>)}</tbody>
+        </table></div>);
+      continue;
+    }
+    if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+[.、)]\s+/.test(line)) {
+      const ordered = /^\s*\d+[.、)]\s+/.test(line);
+      const items: string[] = [];
+      while (i < lines.length && (ordered ? /^\s*\d+[.、)]\s+/ : /^\s*[-*+]\s+/).test(lines[i])) {
+        items.push(lines[i].replace(/^\s*(?:[-*+]|\d+[.、)])\s+/, '')); i++;
+      }
+      const List = ordered ? 'ol' : 'ul';
+      out.push(<List key={key++} className="md-list">{items.map((it, j) => <li key={j}>{mdInline(it, `li${key}-${j}`)}</li>)}</List>);
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      const buf: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ''));
+      out.push(<blockquote key={key++} className="md-quote">{mdInline(buf.join(' '), `q${key}`)}</blockquote>);
+      continue;
+    }
+    const buf = [line.trim()]; i++;
+    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```|\s*[-*+]\s|\s*\d+[.、)]\s|\s*>)/.test(lines[i])
+      && !(lines[i].includes('|') && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1]))) {
+      buf.push(lines[i].trim()); i++;
+    }
+    out.push(<p key={key++} className="md-p">{mdInline(buf.join(' '), `p${key}`)}</p>);
+  }
+  return <div className="md">{out}</div>;
+}
+
 /* ---------------- 任务卡片 ---------------- */
 
 interface TaskCardProps {
@@ -167,7 +251,7 @@ export function TaskCard({ task, agents, onChanged, notify }: TaskCardProps) {
         <div className="task-col">
           <div className="task-col-title">📥 回复 / 结果</div>
           {task.error && <div className="task-error">⚠ {task.error}</div>}
-          {task.result ? <pre className="task-result">{task.result}</pre>
+          {task.result ? <div className="task-result"><Markdown text={task.result} /></div>
             : !task.error && <div className="task-waiting">{['claimed', 'running'].includes(task.status) ? '执行中…' : '暂无结果'}</div>}
           {task.artifacts && task.artifacts.length > 0 && (
             <div className="task-artifacts">
