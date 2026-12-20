@@ -9,6 +9,7 @@ export const ADAPTER_LABEL: Record<Adapter, string> = {
   muse_relay: '智能体 中转站工人',
   launcher_bridge: 'PC 启动器拉取桥',
   webhook_service: 'Webhook 服务',
+  container_agent: '容器智能体（常开，有手脚）',
   mock: 'Mock 联调',
 };
 
@@ -20,6 +21,7 @@ export const CONFIG_TEMPLATE: Record<Adapter, string> = {
   muse_relay: '{\n  "relay_url": "http://<服务器地址>:<端口>",\n  "worker": "worker-1",\n  "scope": "video",\n  "secret_ref": "RELAY_LEADER_TOKEN"\n}',
   launcher_bridge: '{\n  "bridge_url": "http://<服务器地址>:<端口>",\n  "account": "account-1",\n  "secret_ref": "BRIDGE_TOKEN"\n}',
   webhook_service: '{\n  "webhook_url": "http://<服务器地址>:xxxx/hook",\n  "secret_ref": "WEBHOOK_SECRET"\n}',
+  container_agent: '{\n  "webhook_url": "http://<服务器地址>:8932/hook"\n}',
   mock: '{}',
 };
 
@@ -350,7 +352,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
       if (form.autoAccept) config.auto_accept = true;
       if (form.skillIds.length) config.skill_ids = form.skillIds;
       if (form.apiKey.trim()) config.api_key = form.apiKey.trim();
-    } else if (form.adapter === 'webhook_service') {
+    } else if (['webhook_service', 'container_agent'].includes(form.adapter)) {
       if (!form.baseUrl.trim()) return notify('请填 Webhook 地址', true);
       config = { webhook_url: form.baseUrl.trim() };
       if (form.autoAccept) config.auto_accept = true;
@@ -503,9 +505,9 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
               <label>并发上限<input type="number" min={1} value={form.concurrency} onChange={(e) => setForm({ ...form, concurrency: Number(e.target.value) })} /></label>
               <label>路由权重<input type="number" step="0.1" min={0} value={form.weight} onChange={(e) => setForm({ ...form, weight: Number(e.target.value) })} /></label>
             </div>
-            {form.adapter === 'webhook_service' ? (
+            {['webhook_service', 'container_agent'].includes(form.adapter) ? (
               <>
-                <label>Webhook 地址
+                <label>{form.adapter === 'container_agent' ? '容器智能体地址' : 'Webhook 地址'}
                   <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://<服务器地址>:8931/hook" spellCheck={false} />
                 </label>
                 <label>共享密钥
@@ -639,7 +641,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                 </div>
                 <div className="channel-card-actions">
                   <button className="btn btn-sm" onClick={() => ping(a)}>Ping</button>
-                  {['muse_relay', 'launcher_bridge', 'webhook_service'].includes(a.adapter) && (
+                  {['muse_relay', 'launcher_bridge', 'webhook_service', 'container_agent'].includes(a.adapter) && (
                     <button className="btn btn-sm" title="给外部执行端回调工作台用的身份令牌" onClick={() => genToken(a)}>回调Token</button>
                   )}
                   <button className="btn btn-sm" onClick={() => startEdit(a)}>编辑</button>

@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""容器智能体：接收工作台 webhook 任务，工具循环调 OpenAI 兼容模型执行，回调结果。
+
+纯标准库。配置走环境变量：
+  AGENT_PORT       监听端口（默认 8932）
+  AGENT_SECRET     与工作台成员配置一致的共享密钥（必填）
+  WORKBENCH_URL    工作台地址（必填）
+  AGENT_TOKEN      工作台回调 Token（必填）
+  MODEL_BASE_URL   OpenAI 兼容接口地址，如 http://<服务器地址>:<端口>/v1（必填）
+  MODEL_API_KEY    模型接口 Key（必填）
+  MODEL_NAME       模型名（必填）
+  WORKSPACE        工作区根目录（默认 /workspace）
+  AGENT_PUBLIC_URL 本服务对外地址（成果文件链接用，可空）
+  TASK_TIMEOUT     单任务超时秒（默认 1800）
+  MAX_STEPS        工具循环最大步数（默认 30）
+"""
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PORT = int(os.environ.get("AGENT_PORT", "8932"))
+SECRET = os.environ.get("AGENT_SECRET", "")
+WORKBENCH = os.environ.get("WORKBENCH_URL", "").rstrip("/")
+AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "")
+MODEL_BASE = os.environ.get("MODEL_BASE_URL", "").rstrip("/")
+MODEL_KEY = os.environ.get("MODEL_API_KEY", "")
+MODEL_NAME = os.environ.get("MODEL_NAME", "")
+WORKSPACE = Path(os.environ.get("WORKSPACE", "/workspace"))
+PUBLIC_URL = os.environ.get("AGENT_PUBLIC_URL", "").rstrip("/")
+TIMEOUT = int(os.environ.get("TASK_TIMEOUT", "1800"))
+MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))
+
+BLACKLIST = [
+    r"rm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\s+/(\s|$|\*)",
+    r"\bmkfs\b", r"\bdd\b.*\bof=/dev/", r">\s*/dev/(sd|nvme|hd)",
+    r"\b(shutdown|reboot|poweroff|halt)\b", r":\(\)\s*\{",
+    r"\bchmod\s+-R\s+777\s+/", r"\bchown\s+-R\b.*\s/(\s|$)",
+    r"/etc/(passwd|shadow|sudoers)", r"\bdocker\b", r"\bkubectl\b",
+    r"\biptables\b", r"\bsystemctl\b", r"\bmount\b", r"\bumount\b",
+]
+
+
+def callback(task_id, action, payload):
+    if not WORKBENCH or not AGENT_TOKEN:
+        print(f"[agent] 回调未配置，跳过 {action} task={task_id}", flush=True)
+        return
+    req = urllib.request.Request(
+        f"{WORKBENCH}/api/agent/tasks/{task_id}/{action}",
+        data=json.dumps(payload, ensure_ascii=False).encode(),
+        headers={"Content-Type": "application/json", "X-Agent-Token": AGENT_TOKEN},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            print(f"[agent] callback {action} task={task_id} -> {r.status}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] callback {action} task={task_id} 失败: {e}", flush=True)
+
+
+def safe_path(task_dir: Path, rel: str) -> Path:
+    p = (task_dir / rel).resolve()
+    if task_dir.resolve() not in p.parents and p != task_dir.resolve():
+        raise ValueError(f"路径越出工作区: {rel}")
+    return p
+
+
+def run_tool(task_dir: Path, name: str, args: dict) -> str:
+    if name == "shell":
+        cmd = str(args.get("command", ""))
+        for pat in BLACKLIST:
+            if re.search(pat, cmd):
+                return f"拒绝执行：命中危险命令黑名单（{pat}）"
+        try:
+            r = subprocess.run(cmd, shell=True, cwd=task_dir, capture_output=True,
+                               text=True, timeout=min(int(args.get("timeout", 300)), 900))
+            out = (r.stdout or "") + (("\n[stderr]\n" + r.stderr) if r.stderr else "")
+            return f"exit={r.returncode}\n{out[-8000:]}"
+        except subprocess.TimeoutExpired:
+            return "命令超时"
+    if name == "write_file":
+        p = safe_path(task_dir, str(args["path"]))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(args.get("content", "")), encoding="utf-8")
+        return f"已写入 {args['path']}（{p.stat().st_size} 字节）"
+    if name == "read_file":
+        p = safe_path(task_dir, str(args["path"]))
+        return p.read_text(encoding="utf-8", errors="replace")[:12000]
+    if name == "list_dir":
+        p = safe_path(task_dir, str(args.get("path", ".")))
+        return "\n".join(sorted(str(x.relative_to(task_dir)) + ("/" if x.is_dir() else f" ({x.stat().st_size}B)")
+                                 for x in p.rglob("*") if x.is_file() or x.is_dir()))[:8000] or "(空)"
+    if name == "http_get":
+        req = urllib.request.Request(str(args["url"]), headers={"User-Agent": "container-agent"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read(200000).decode("utf-8", "replace")[:12000]
+    return f"未知工具 {name}"
+
+
+TOOLS = [
+    {"type": "function", "function": {"name": "shell", "description": "在任务工作区执行 shell 命令（可用 git/ffmpeg/curl/python3）",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "写文件到工作区",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "读工作区文件",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "list_dir", "description": "列工作区文件",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "http_get", "description": "GET 一个 URL 返回文本",
+     "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+]
+
+SYSTEM = """你是容器智能体，在 NAS 容器的任务工作区里干活。用工具完成任务，不要只给方案。
+规则：先看工作区现状；产出文件放工作区；完成后用一句话总结做了什么、产出文件路径、验证结果。
+危险操作（删数据/付款/发布/明文密码）不要做，说明阻塞。回答用中文。"""
+
+
+def chat(messages):
+    body = {"model": MODEL_NAME, "messages": messages, "tools": TOOLS, "temperature": 0.3}
+    req = urllib.request.Request(
+        f"{MODEL_BASE}/chat/completions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {MODEL_KEY}"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return json.loads(r.read())
+
+
+def run_task(task_id, title, body):
+    task_dir = WORKSPACE / f"task-{task_id}"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.wait(60):
+            callback(task_id, "heartbeat", {"stage": "执行中"})
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+    deadline = time.time() + TIMEOUT
+    try:
+        callback(task_id, "progress", {"stage": "已开工", "log": "容器智能体接单"})
+        messages = [{"role": "system", "content": SYSTEM},
+                    {"role": "user", "content": f"# {title}\n\n{body}"}]
+        final = ""
+        for step in range(MAX_STEPS):
+            if time.time() > deadline:
+                raise TimeoutError(f"任务超时（{TIMEOUT}s）")
+            resp = chat(messages)
+            msg = resp["choices"][0]["message"]
+            calls = msg.get("tool_calls") or []
+            if not calls:
+                final = msg.get("content") or ""
+                break
+            messages.append(msg)
+            for c in calls:
+                fn = c["function"]["name"]
+                try:
+                    args = json.loads(c["function"].get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                callback(task_id, "progress", {"stage": f"步骤{step + 1}", "log": f"{fn}: {str(args)[:160]}"})
+                try:
+                    out = run_tool(task_dir, fn, args)
+                except Exception as e:  # noqa: BLE001
+                    out = f"工具出错: {e}"
+                messages.append({"role": "tool", "tool_call_id": c.get("id", fn), "content": out[:12000]})
+        else:
+            final = final or f"已达最大步数 {MAX_STEPS}，请看工作区产出。"
+        files = [str(p.relative_to(task_dir)) for p in sorted(task_dir.rglob("*")) if p.is_file()]
+        urls = [f"{PUBLIC_URL}/files/task-{task_id}/{f}" for f in files] if PUBLIC_URL else []
+        result = final + ("\n\n产出文件（工作区 task-%d/）：\n" % task_id + "\n".join(files) if files else "")
+        callback(task_id, "complete", {"result": result[:8000], "artifact_urls": urls[:20]})
+    except Exception as e:  # noqa: BLE001
+        callback(task_id, "fail", {"reason": str(e)[:500]})
+    finally:
+        stop.set()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._json(200, {"ok": True, "service": "container-agent", "model": MODEL_NAME})
+        if self.path.startswith("/files/"):
+            rel = self.path[len("/files/"):]
+            try:
+                p = safe_path(WORKSPACE, rel)
+            except ValueError:
+                return self._json(403, {"error": "forbidden"})
+            if not p.is_file():
+                return self._json(404, {"error": "not found"})
+            data = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path not in ("/hook", "/"):
+            return self._json(404, {"error": "not found"})
+        if SECRET and self.headers.get("Authorization", "") != f"Bearer {SECRET}":
+            return self._json(401, {"error": "unauthorized"})
+        try:
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        except Exception:
+            return self._json(400, {"error": "bad json"})
+        task_id = payload.get("task_id")
+        threading.Thread(target=run_task, args=(task_id, payload.get("title", ""),
+                                                 payload.get("body", "")), daemon=True).start()
+        self._json(202, {"ok": True, "task_id": task_id})
+
+
+if __name__ == "__main__":
+    WORKSPACE.mkdir(parents=True, exist_ok=True)
+    print(f"[agent] listening :{PORT} model={MODEL_NAME} base={MODEL_BASE}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

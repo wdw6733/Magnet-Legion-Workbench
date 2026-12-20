@@ -10,6 +10,7 @@ export type Adapter =
   | 'muse_relay'
   | 'launcher_bridge'
   | 'webhook_service'
+  | 'container_agent'
   | 'mock';
 
 export interface Channel {

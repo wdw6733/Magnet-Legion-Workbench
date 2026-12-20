@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
 
-ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "code_render", "muse_relay", "launcher_bridge", "webhook_service", "mock"}
+ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "code_render", "muse_relay", "launcher_bridge", "webhook_service", "container_agent", "mock"}
 # 红线关键词：命中进 pending_approval（对外发布/付款/删数据/明文凭据/危险命令）
 REDLINE_KEYWORDS = [
     "发布", "付款", "支付", "下单", "转账", "删除数据", "删数据", "清空数据库",
@@ -1165,7 +1165,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
             # 入队式适配器：POST 到配置地址，成功后 running 等回调
             url_key = {"muse_relay": "relay_url", "launcher_bridge": "bridge_url",
-                       "webhook_service": "webhook_url"}[adapter]
+                       "webhook_service": "webhook_url", "container_agent": "webhook_url"}[adapter]
             url = config.get(url_key) or ""
             if not url:
                 await block_task(get_task(task_id),
@@ -1179,7 +1179,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             if secret:
                 headers["Authorization"] = f"Bearer {secret}"
             payload = {"task_id": task_id, "channel_id": task["channel_id"],
-                       "title": task["title"], "body": task["body"],
+                       "title": task["title"], "body": (task["body"] or "") + att_note(task) + skill_text(db, task, agent),
                        "tags": jload(task["tags"], []), "priority": task["priority"],
                        "agent": agent["name"], "config_public": pub_config(config),
                        "callback": {"heartbeat": f"/api/agent/tasks/{task_id}/heartbeat",
@@ -1400,7 +1400,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             url_key = {"openai_compatible": "base_url", "openai_video": "base_url",
                        "openai_image": "base_url", "code_render": "base_url",
                        "muse_relay": "relay_url",
-                       "launcher_bridge": "bridge_url", "webhook_service": "webhook_url"}[adapter]
+                       "launcher_bridge": "bridge_url", "webhook_service": "webhook_url", "container_agent": "webhook_url"}[adapter]
             url = (config.get(url_key) or "").rstrip("/")
             if not url:
                 detail = f"配置缺失：{url_key} 未配置"
