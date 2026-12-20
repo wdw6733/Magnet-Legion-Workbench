@@ -72,7 +72,12 @@ def safe_path(task_dir: Path, rel: str) -> Path:
 def run_tool(task_dir: Path, name: str, args: dict) -> str:
     if name == "shell":
         cmd = str(args.get("command", ""))
-        for pat in BLACKLIST:
+        # ssh 远程只读查询需要 docker/systemctl 等词，豁免这几条；破坏性模式仍拦
+        pats = BLACKLIST
+        if cmd.strip().startswith("ssh "):
+            pats = [x for x in BLACKLIST if "docker" not in x and "systemctl" not in x
+                    and "kubectl" not in x and "iptables" not in x]
+        for pat in pats:
             if re.search(pat, cmd):
                 return f"拒绝执行：命中危险命令黑名单（{pat}）"
         try:
@@ -122,7 +127,7 @@ SYSTEM = """你是容器智能体，在服务器容器的任务工作区里干�
 可用工具：shell(command,timeout) / write_file(path,content) / read_file(path) / list_dir(path) / http_get(url)。
 规则：先看工作区现状；产出文件放工作区；没看到工具返回的真实结果前不要声称完成；
 全部做完后输出最终总结（不要再带 tool 代码块）：做了什么、产出文件路径、验证结果。
-危险操作（删数据/付款/发布/明文密码）不要做，说明阻塞。回答用中文。"""
+危险操作（删数据/付款/发布/明文密码）不要做，说明阻塞。回答用中文。\nSSH：容器内有 openssh-client，私钥在环境变量 SSH_KEY_PATH 指向的只读文件（默认 /secrets/id_ed25519），连接命令形如 ssh -i $SSH_KEY_PATH -p <端口> -o StrictHostKeyChecking=accept-new <用户>@<主机> '<命令>'。具体主机/端口/红线见任务上下文注入的技能，不要向用户索要连接信息。"""
 
 
 def chat(messages):

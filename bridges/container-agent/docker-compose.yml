@@ -14,5 +14,7 @@ services:
       MODEL_API_KEY: ${MODEL_API_KEY:?}
       MODEL_NAME: ${MODEL_NAME:?}
       AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL:-}
+      SSH_KEY_PATH: ${SSH_KEY_PATH:-/secrets/id_ed25519}
     volumes:
       - ./workspace:/workspace
+      - ./secrets:/secrets:ro

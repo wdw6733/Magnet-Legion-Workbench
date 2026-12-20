@@ -1,5 +1,5 @@
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg git curl ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg git curl ca-certificates openssh-client \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY agent.py /app/agent.py
