@@ -146,6 +146,37 @@ export default function App() {
     await api.updateChecklist(item.id, { title: item.title, status: 'doing' });
     notify('已下发为任务'); void loadAll();
   };
+  /* ---------- 工作台内确认决策 ---------- */
+  const decideChecklist = async (item: ChecklistItem, agentId: number, decision: 'do' | 'skip', instruction: string) => {
+    const today = new Date();
+    const date = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    const nextStep = (item.note ? parseNote(item.note).find((s) => s.title === '下一步')?.body.trim() : '') || '';
+    const custom = instruction.trim();
+    if (decision === 'skip') {
+      const record = `决策（${date}）：不做/跳过${custom ? `——${custom}` : ''}${nextStep ? `（原下一步：${nextStep}）` : ''}`;
+      let note = item.note || '';
+      note = /^下一步[：:].*$/m.test(note)
+        ? note.replace(/^下一步[：:].*$/m, '下一步：已决定不做，等新指令。')
+        : `${note}${note ? '\n' : ''}下一步：已决定不做，等新指令。`;
+      note = `${note}\n${record}`;
+      await api.updateChecklist(item.id, { note, status: 'todo' });
+      notify('已记录决策：不做/跳过'); void loadAll();
+      return;
+    }
+    const targetChannelId = item.channel_id ?? channel?.id;
+    if (!targetChannelId) return notify('先选频道', true);
+    const taskText = custom || nextStep || item.title;
+    const record = `决策（${date}）：就按下一步做——${taskText}`;
+    const note = `${item.note || ''}${item.note ? '\n' : ''}${record}`;
+    await api.createTask({ channel_id: targetChannelId,
+      title: `${item.title}：${taskText}`.slice(0, 80),
+      body: `${taskText}\n\n【上下文】\n${item.note || item.title}\n\n【${record}】`,
+      assign_mode: agentId > 0 ? 'mention' : 'auto',
+      agent_id: agentId > 0 ? agentId : undefined,
+      use_channel_default: agentId === -1 });
+    await api.updateChecklist(item.id, { note, status: 'doing' });
+    notify('已确认并下发'); void loadAll();
+  };
   const checklistByChannel = useMemo(() => {
     const m = new Map<number, number>();
     for (const c of checklist) {
@@ -344,7 +375,7 @@ export default function App() {
                 siblings={checklist.filter((c) => c.channel_id != null && c.channel_id === selectedCheck.channel_id)}
                 dispatchTo={dispatchTo} setDispatchTo={setDispatchTo}
                 onSelect={setSelectedCheckId} onClose={() => setSelectedCheckId(null)}
-                onDispatch={dispatchChecklist} onChanged={() => void loadAll()} notify={notify} />
+                onDispatch={dispatchChecklist} onDecide={decideChecklist} onChanged={() => void loadAll()} notify={notify} />
             ) : selectedTask ? (
               <div className="board-body">
                 <TaskCard task={selectedTask} agents={agents} onChanged={() => void loadAll()} notify={notify} />
@@ -486,9 +517,11 @@ function parseNote(note: string): { title: string; body: string }[] {
     const bracket = line.match(/^【([^】]+)】\s*(.*)$/);
     const md = line.match(/^#{1,3}\s+(.+)$/);
     const plain = line.match(/^([^：:\s]{2,8})[：:]\s*(.*)$/);
+    const decision = line.match(/^(决策（[^）]+）)[：:]\s*(.*)$/);
     let title = '';
     let rest = '';
-    if (bracket) { title = bracket[1]; rest = bracket[2]; }
+    if (decision) { title = decision[1]; rest = decision[2]; }
+    else if (bracket) { title = bracket[1]; rest = bracket[2]; }
     else if (md) { title = md[1].trim(); }
     else if (plain && NOTE_HEADINGS.includes(plain[1])) { title = plain[1]; rest = plain[2]; }
     if (title) {
@@ -502,16 +535,22 @@ function parseNote(note: string): { title: string; body: string }[] {
   return sections.map((x) => ({ title: x.title, body: x.body.join('\n') })).filter((x) => x.body || x.title !== '上下文');
 }
 
-function ChecklistDetail({ item, channels, agents, siblings, dispatchTo, setDispatchTo, onSelect, onClose, onDispatch, onChanged, notify }: {
+function ChecklistDetail({ item, channels, agents, siblings, dispatchTo, setDispatchTo, onSelect, onClose, onDispatch, onDecide, onChanged, notify }: {
   item: ChecklistItem; channels: Channel[]; agents: Agent[]; siblings: ChecklistItem[];
   dispatchTo: number; setDispatchTo: (v: number) => void;
   onSelect: (id: number) => void; onClose: () => void;
   onDispatch: (i: ChecklistItem, agentId: number) => Promise<void>;
+  onDecide: (i: ChecklistItem, agentId: number, decision: 'do' | 'skip', instruction: string) => Promise<void>;
   onChanged: () => void; notify: (m: string, e?: boolean) => void;
 }) {
   const ch = channels.find((c) => c.id === item.channel_id) || null;
   const statusLabel = { todo: '待办', doing: '🔄 进行中', done: '✅ 已完成' }[item.status];
   const sections = item.note ? parseNote(item.note) : [];
+  const nextStep = sections.find((s) => s.title === '下一步')?.body.trim() || '';
+  const [decision, setDecision] = useState<'do' | 'skip'>('do');
+  const [instruction, setInstruction] = useState('');
+  const [deciding, setDeciding] = useState(false);
+  useEffect(() => { setDecision('do'); setInstruction(''); }, [item.id]);
   return (
     <div className="board-body check-detail">
       <h2 className="check-detail-title">{item.title}</h2>
@@ -526,6 +565,34 @@ function ChecklistDetail({ item, channels, agents, siblings, dispatchTo, setDisp
           <div className="check-detail-sec-body">{sec.body}</div>
         </div>
       )) : <div className="board-empty">暂无上下文记录。点「下发」派给成员，或在清单里补充背景。</div>}
+      {item.status !== 'done' && (
+        <div className="decision-box">
+          <div className="check-detail-sec-title">🧭 在这里确认决策</div>
+          <div className="decision-btns">
+            <button className={`btn ${decision === 'do' ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setDecision('do')}>✅ 就按下一步做</button>
+            <button className={`btn ${decision === 'skip' ? 'btn-danger' : 'btn-ghost'}`}
+              onClick={() => setDecision('skip')}>❌ 不做/跳过</button>
+          </div>
+          <textarea className="decision-input" rows={2} value={instruction}
+            onChange={(e) => setInstruction(e.target.value)}
+            placeholder={decision === 'do'
+              ? (nextStep ? `自定义指令（留空就按下一步：${nextStep}）` : '自定义指令：具体要干的活')
+              : '不做的原因（可留空）'} />
+          <button className="btn btn-primary decision-confirm" disabled={deciding}
+            onClick={async () => {
+              setDeciding(true);
+              try { await onDecide(item, dispatchTo, decision, instruction); setInstruction(''); }
+              catch (e) { notify(e instanceof Error ? e.message : '确认失败', true); }
+              finally { setDeciding(false); }
+            }}>
+            {deciding ? '处理中…' : decision === 'do' ? '确认并下发' : '确认不做'}
+          </button>
+          <div className="decision-hint">
+            {decision === 'do' ? '确认后记录决策并生成具体任务，下发给下方所选成员。' : '确认后记录决策，下一步改为「已决定不做，等新指令」。'}
+          </div>
+        </div>
+      )}
       <div className="check-detail-actions">
         <label className="check-label">
           <input type="checkbox" checked={item.status === 'done'}
