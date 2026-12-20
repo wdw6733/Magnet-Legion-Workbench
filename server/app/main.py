@@ -104,6 +104,34 @@ def relay_sign_payload(worker: str, scope: str, title: str, ask: str) -> dict:
                                   "date": date, "code": code}}
 
 
+
+def pick_bridge_account(data: dict, now_ts: float) -> tuple[str, str]:
+    """桥自动分配：心跳新鲜(15分钟内) → 空闲(在手任务少) → 周额度剩余多 → 永久额度剩余多。
+    data: {"workers": {name: {quota_weekly, quota_extra, last_seen, enabled}}, "load": {name: n}}
+    返回 (acct-N, 依据说明)；无可用数据返回 ("", 原因)。worker-6 等 enabled=0 排除。"""
+    workers = (data or {}).get("workers") or {}
+    load = (data or {}).get("load") or {}
+    cands = []
+    for name, w in workers.items():
+        if not name.startswith("worker-") or not (w or {}).get("enabled", 1):
+            continue
+        seen = (w or {}).get("last_seen") or 0
+        stale = 1 if (not seen or now_ts - seen > 900) else 0
+        weekly = (w or {}).get("quota_weekly")
+        extra = (w or {}).get("quota_extra")
+        cands.append((stale, load.get(name, 0),
+                      -(weekly if weekly is not None else 0),
+                      -(extra if extra is not None else 0), name, weekly, extra))
+    if not cands:
+        return "", "无额度数据"
+    cands.sort()
+    stale, ld, _nw, _ne, name, weekly, extra = cands[0]
+    acct = "acct-" + name.split("-", 1)[1]
+    why = (f"自动分配 {acct}（{name}）：心跳{'新鲜' if not stale else '过期'}、"
+           f"在手任务 {ld}、周额度剩余 {weekly}、永久额度剩余 {extra}")
+    return acct, why
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1080,6 +1108,16 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 if err:
                     await block_task(get_task(task_id), f"{agent['name']} {err}。")
                     return
+                if not account or account.lower() == "auto":
+                    import time as _time
+                    qpath = pathlib.Path(data_dir) / "worker-quota.json"
+                    try:
+                        qdata = json.loads(qpath.read_text()) if qpath.exists() else {}
+                    except Exception:
+                        qdata = {}
+                    account, why = pick_bridge_account(qdata, _time.time())
+                    add_event(task_id, "bridge_auto_assign",
+                              why if account else f"自动分配无数据（{why}），回退桥内分配")
                 intent = f"# {task['title']}\n\n{task['body']}" + att_note(task) + skill_text(db, task, agent)
                 headers = {"Content-Type": "application/json"}
                 if secret:

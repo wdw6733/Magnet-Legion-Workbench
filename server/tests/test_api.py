@@ -300,3 +300,21 @@ def test_channel_default_agent_routing(client, auth):
     ch2 = client.patch(f"/api/channels/{ch['id']}", headers=auth,
                        json={"default_agent_id": 0}).json()
     assert ch2["default_agent_id"] is None
+
+
+def test_pick_bridge_account():
+    import time
+    from app.main import pick_bridge_account
+    now = time.time()
+    data = {"workers": {
+        "worker-2": {"quota_weekly": 50, "quota_extra": 9, "last_seen": now, "enabled": 1},
+        "worker-3": {"quota_weekly": 90, "quota_extra": 1, "last_seen": now, "enabled": 1},
+        "worker-4": {"quota_weekly": 99, "quota_extra": 9, "last_seen": now - 9999, "enabled": 1},
+        "worker-6": {"quota_weekly": 100, "quota_extra": 9, "last_seen": now, "enabled": 0},
+    }, "load": {"worker-3": 2}}
+    acct, why = pick_bridge_account(data, now)
+    assert acct == "acct-" + "2"  # 空闲优先于周额度；心跳过期与停用排除
+    data["load"] = {}
+    acct, _ = pick_bridge_account(data, now)
+    assert acct == "acct-" + "3"  # 都空闲时周额度剩余多优先
+    assert pick_bridge_account({}, now)[0] == ""
