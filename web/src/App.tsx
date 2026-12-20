@@ -11,6 +11,17 @@ const ACTIVE_STATUSES = ['pending_approval', 'queued', 'claimed', 'running', 're
 
 export default function App() {
   const [auth, setAuth] = useState<AuthState>('checking');
+  const [boardW, setBoardW] = useState(() => Number(localStorage.getItem('legion-board-w')) || 560);
+  const dragBoard = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX; const startW = boardW;
+    const move = (ev: PointerEvent) => {
+      const w = Math.min(Math.max(startW + (startX - ev.clientX), 300), window.innerWidth - 420);
+      setBoardW(w); localStorage.setItem('legion-board-w', String(w));
+    };
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  };
   const [channels, setChannels] = useState<Channel[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [feed, setFeed] = useState<FeedItem[]>([]);
@@ -336,7 +347,8 @@ export default function App() {
           )}
         </section>
 
-        <aside className="board">
+        <div className="board-splitter" title="拖动调整左右宽度" onPointerDown={dragBoard} />
+        <aside className="board" style={{ width: boardW }}>
           <div className="board-head">📊 任务进度 <span className="board-live">● 实时</span></div>
           <TaskBoard tasks={allTasks} channels={channels} agents={agents}
             onChanged={() => void loadAll()} notify={notify}
