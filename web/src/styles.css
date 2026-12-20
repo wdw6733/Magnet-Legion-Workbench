@@ -215,7 +215,7 @@ a { color: var(--accent); }
 .task-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .reroute-wrap { position: relative; }
 .reroute-menu {
-  position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 20; min-width: 210px;
+  position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 40; min-width: min(210px, 80vw); max-width: min(320px, 90vw); max-height: min(300px, 50dvh); overflow-y: auto;
   background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 5px;
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55); display: flex; flex-direction: column;
 }
@@ -238,10 +238,12 @@ a { color: var(--accent); }
 .tag-toggle:hover { border-color: var(--accent); }
 .tag-on { background: rgba(34, 211, 238, 0.16); color: #7dd3fc; border-color: rgba(34, 211, 238, 0.55); font-weight: 650; }
 .composer-input-row { display: flex; gap: 10px; align-items: flex-end; }
-.composer-input-row textarea { flex: 1; resize: vertical; min-height: 52px; max-height: 180px; line-height: 1.55; }
+.composer-textarea-wrap { position: relative; flex: 1; min-width: 0; }
+.composer-input-row textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 52px; max-height: 180px; line-height: 1.55; }
 .btn-send { padding: 13px 24px; font-size: 15px; }
 .mention-popup {
-  position: absolute; left: 16px; bottom: calc(100% + 4px); z-index: 25; width: min(380px, calc(100vw - 32px));
+  position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 40; width: min(380px, 100%);
+  max-height: min(300px, 50dvh); overflow-y: auto; overscroll-behavior: contain;
   background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 6px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
 }

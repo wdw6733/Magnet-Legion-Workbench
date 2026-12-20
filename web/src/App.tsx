@@ -1662,20 +1662,6 @@ function Composer({ channel, agents, notify, onSent }: {
 
   return (
     <div className="composer">
-      {mentionQuery != null && mentionCandidates.length > 0 && (
-        <div className="mention-popup">
-          <div className="mention-title">@ 指定成员执行</div>
-          {mentionCandidates.map((a) => (
-            <button key={a.id} className="mention-item" onMouseDown={(e) => { e.preventDefault(); pickMention(a); }}>
-              <Avatar name={a.name} size={26} />
-              <span className={`dot ${healthDot(a).cls}`} />
-              <span className="mention-name">{a.name}</span>
-              <span className="mention-role">{a.role || ''}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
       <div className="composer-bar">
         <div className="mode-switch">
           <button className={mode === 'message' ? 'mode-on' : ''} onClick={() => setMode('message')}>💬 发言</button>
@@ -1738,6 +1724,20 @@ function Composer({ channel, agents, notify, onSent }: {
           {uploading ? '⏳' : '📎'}
           <input type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = ''; }} />
         </label>
+        <div className="composer-textarea-wrap">
+        {mentionQuery != null && mentionCandidates.length > 0 && (
+          <div className="mention-popup">
+            <div className="mention-title">@ 指定成员执行</div>
+            {mentionCandidates.map((a) => (
+              <button key={a.id} className="mention-item" onMouseDown={(e) => { e.preventDefault(); pickMention(a); }}>
+                <Avatar name={a.name} size={26} />
+                <span className={`dot ${healthDot(a).cls}`} />
+                <span className="mention-name">{a.name}</span>
+                <span className="mention-role">{a.role || ''}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <textarea
           ref={taRef}
           value={text}
@@ -1757,6 +1757,7 @@ function Composer({ channel, agents, notify, onSent }: {
             if (e.key === 'Escape') setMentionQuery(null);
           }}
         />
+        </div>
         <button className="btn btn-primary btn-send" disabled={sending || uploading || (!text.trim() && attachments.length === 0)} onClick={() => void send()}>
           {sending ? '发送中…' : mode === 'task' ? '下发任务' : '发送'}
         </button>
