@@ -6,6 +6,7 @@ export type Adapter =
   | 'openai_compatible'
   | 'openai_video'
   | 'openai_image'
+  | 'code_render'
   | 'muse_relay'
   | 'launcher_bridge'
   | 'webhook_service'

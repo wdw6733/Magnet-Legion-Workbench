@@ -33,6 +33,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# 代码渲染适配器：headless chromium 逐帧截图 + ffmpeg 合成 MP4
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium ffmpeg fonts-noto-cjk \
+ && rm -rf /var/lib/apt/lists/*
+
 # 先装依赖（利用层缓存），requirements.txt 不存在时跳过
 COPY server/requirements.txt* /tmp/
 RUN if [ -f /tmp/requirements.txt ]; then \

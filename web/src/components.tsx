@@ -5,6 +5,7 @@ export const ADAPTER_LABEL: Record<Adapter, string> = {
   openai_compatible: 'OpenAI兼容 API（对话）',
   openai_video: '视频生成 API',
   openai_image: '生图 API',
+  code_render: '代码渲染 API（写脚本+渲染MP4）',
   muse_relay: '智能体 中转站工人',
   launcher_bridge: 'PC 启动器拉取桥',
   webhook_service: 'Webhook 服务',
@@ -15,6 +16,7 @@ export const CONFIG_TEMPLATE: Record<Adapter, string> = {
   openai_compatible: '{\n  "base_url": "http://<服务器地址>:xxxx/v1",\n  "model": "example-model",\n  "secret_ref": "API_GATEWAY_KEY"\n}',
   openai_video: '{}',
   openai_image: '{}',
+  code_render: '{}',
   muse_relay: '{\n  "relay_url": "http://<服务器地址>:<端口>",\n  "worker": "worker-1",\n  "scope": "video",\n  "secret_ref": "RELAY_LEADER_TOKEN"\n}',
   launcher_bridge: '{\n  "bridge_url": "http://<服务器地址>:<端口>",\n  "account": "account-1",\n  "secret_ref": "BRIDGE_TOKEN"\n}',
   webhook_service: '{\n  "webhook_url": "http://<服务器地址>:xxxx/hook",\n  "secret_ref": "WEBHOOK_SECRET"\n}',
@@ -335,12 +337,13 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
     if (!form) return;
     if (!form.name.trim()) return notify('请填智能体名称', true);
     let config: Record<string, unknown>;
-    if (['openai_compatible', 'openai_video', 'openai_image'].includes(form.adapter)) {
+    if (['openai_compatible', 'openai_video', 'openai_image', 'code_render'].includes(form.adapter)) {
       if (!form.baseUrl.trim()) return notify('请填 API 地址', true);
-      if (form.adapter === 'openai_compatible' && form.models.length === 0 && !form.model.trim()) return notify('请先获取并选择模型', true);
+      if (['openai_compatible', 'code_render'].includes(form.adapter) && form.models.length === 0 && !form.model.trim()) return notify('请先获取并选择模型', true);
       config = { base_url: form.baseUrl.trim().replace(/\/$/, '') };
       const ms = form.models.length ? form.models : (form.model.trim() ? [form.model.trim()] : []);
       if (ms.length) { config.models = ms; config.model = ms[0]; }
+      if (form.adapter === 'code_render') { config.duration = Number(form.duration) || 15; }
       if (form.adapter === 'openai_video') { config.duration = Number(form.duration) || 10; const szs = form.sizes.length ? form.sizes : ['16:9']; config.sizes = szs; config.size = szs[0]; }
       if (form.adapter === 'openai_image') { const szs2 = form.sizes.length ? form.sizes : ['1:1']; config.sizes = szs2; config.size = szs2[0]; }
       if (form.insecureTls) config.insecure_tls = true;
@@ -511,7 +514,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                 </label>
                 <p className="form-hint">保存后点成员卡片「回调Token」生成令牌，填到外部服务的配置里，它才能回报结果。</p>
               </>
-            ) : ['openai_compatible', 'openai_video', 'openai_image'].includes(form.adapter) ? (
+            ) : ['openai_compatible', 'openai_video', 'openai_image', 'code_render'].includes(form.adapter) ? (
               <>
                 <label>API 地址
                   <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://服务器地址:端口/v1" spellCheck={false} />
@@ -522,9 +525,10 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                 </label>
                 {form.adapter !== 'openai_compatible' && (
                   <div className="form-row">
-                    {form.adapter === 'openai_video' && (
+                    {['openai_video', 'code_render'].includes(form.adapter) && (
                       <label>时长（秒）<input type="number" min={1} max={60} value={form.duration} onChange={(e) => setForm({ ...form, duration: Number(e.target.value) })} /></label>
                     )}
+                    {form.adapter !== 'code_render' && (
                     <label>比例（可多选，每个比例各生成一份）
                       <div className="size-chips">
                         {(form.adapter === 'openai_video' ? ['16:9', '9:16', '1:1', '4:3', '3:4'] : ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']).map((x) => (
@@ -536,10 +540,14 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                         ))}
                       </div>
                     </label>
+                    )}
                   </div>
                 )}
+                {form.adapter === 'code_render' && (
+                  <p className="form-hint">模型只写 HTML/Canvas 动画脚本，工作台容器内逐帧渲染成 1280×720 MP4 回任务卡。适合对话型强模型做程序动画视频。</p>
+                )}
                 <label className="check-label"><input type="checkbox" checked={form.insecureTls} onChange={(e) => setForm({ ...form, insecureTls: e.target.checked })} /> 忽略 HTTPS 证书校验（自签名内网服务勾选）</label>
-                <label>模型（可多选，每个模型各答一份）{form.adapter !== 'openai_compatible' ? '（可空）' : ''}
+                <label>模型（可多选，每个模型各答一份）{!['openai_compatible', 'code_render'].includes(form.adapter) ? '（可空）' : ''}
                   {form.models.length > 0 && (
                     <div className="size-chips">
                       {form.models.map((m) => (

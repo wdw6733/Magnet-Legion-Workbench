@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
 
-ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "muse_relay", "launcher_bridge", "webhook_service", "mock"}
+ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "code_render", "muse_relay", "launcher_bridge", "webhook_service", "mock"}
 # 红线关键词：命中进 pending_approval（对外发布/付款/删数据/明文凭据/危险命令）
 REDLINE_KEYWORDS = [
     "发布", "付款", "支付", "下单", "转账", "删除数据", "删数据", "清空数据库",
@@ -561,7 +561,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             return None
         tags = set(jload(agent["tags"], []))
         # 媒体成员不抢普通任务：自动认领时须任务标签命中其媒体标签（@指定不受限）
-        if agent["adapter"] in ("openai_video", "openai_image"):
+        if agent["adapter"] in ("openai_video", "openai_image", "code_render"):
             media = {"video", "image", "视频", "生图", "图片", "media-gen"}
             if not (set(req) & media):
                 return None
@@ -862,6 +862,73 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 add_event(task_id, "completed", "媒体生成完成，进入待验收")
                 add_message(task["channel_id"], "agent", agent["id"], agent["name"],
                             f"「{task['title']}」已生成，成果在任务卡里，请总领导验收。")
+                return
+
+            if adapter == "code_render":
+                from .code_render import extract_html, render_html_to_mp4, CodeRenderError
+                base = norm_base(config.get("base_url") or "")
+                model = (config.get("models") or [config.get("model") or ""])[0]
+                if not base or not model:
+                    await block_task(get_task(task_id),
+                                     f"{agent['name']} 配置缺失：base_url/model 未配置。")
+                    return
+                secret, err = secret_for(config)
+                if err:
+                    await block_task(get_task(task_id), f"{agent['name']} {err}。")
+                    return
+                duration = max(1, min(int(config.get("duration") or 15), 60))
+                prompt = (task["body"] or task["title"]).strip()
+                for a in db.q("SELECT name FROM agents"):
+                    prompt = prompt.replace(f"@{a['name']}", "").strip()
+                system = (
+                    "你是代码动画导演。只输出一个完整自包含的 HTML 文件，不要任何解释、不要 markdown 代码块。"
+                    "硬性契约：页面含 <canvas id=\"film\" width=\"1280\" height=\"720\">，"
+                    "body margin 为 0，画布铺满；定义全局函数 window.renderFrame = function(p){...}，"
+                    f"p 为 0..1 的动画进度（总时长 {duration} 秒），每次调用按 p 画出该帧完整画面，"
+                    "函数必须是纯函数式：同一 p 多次调用画面一致，不依赖真实时间与随机状态（随机须用固定种子）。"
+                    "禁止引用任何外部资源（图片/字体/脚本/CDN），全部用 Canvas 2D 绘制。"
+                    "画面要精致：渐变、光影、粒子、层次感，电影感构图。")
+                headers = {"Content-Type": "application/json"}
+                if secret:
+                    headers["Authorization"] = f"Bearer {secret}"
+                add_event(task_id, "progress", f"模型 {model} 写动画脚本中…")
+                async with httpx.AsyncClient(timeout=300, follow_redirects=True,
+                                             verify=(False if config.get('insecure_tls') else tls_verify(base))) as client:
+                    resp = await client.post(f"{base}/chat/completions", headers=headers, json={
+                        "model": model, "messages": [
+                            {"role": "system", "content": system + skill_text(db, task, agent)},
+                            {"role": "user", "content": prompt}]})
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"写脚本步骤失败：上游 HTTP {resp.status_code}：{resp.text[:300]}")
+                    try:
+                        content = resp.json()["choices"][0]["message"]["content"]
+                    except Exception:
+                        raise RuntimeError(f"写脚本步骤失败：上游返回不是预期 JSON：{resp.text[:200]}")
+                html = extract_html(content)
+                updir = pathlib.Path(data_dir) / "uploads"
+                updir.mkdir(parents=True, exist_ok=True)
+                stem = secrets.token_hex(12)
+                html_name = f"{stem}.html"
+                (updir / html_name).write_text(html, encoding="utf-8")
+                add_event(task_id, "progress", f"脚本已生成（{len(html)} 字符），渲染 {duration} 秒视频中…")
+                mp4_name = f"{stem}.mp4"
+
+                def _prog(done, total):
+                    set_task(task_id, last_heartbeat=now_iso())
+                try:
+                    await asyncio.to_thread(render_html_to_mp4, html, updir / mp4_name,
+                                            duration, _prog)
+                except CodeRenderError as e:
+                    raise RuntimeError(str(e))
+                artifacts = [{"name": "代码渲染视频", "url": f"/api/files/{mp4_name}"},
+                             {"name": "动画脚本 HTML", "url": f"/api/files/{html_name}"}]
+                result = (f"代码渲染完成：{duration} 秒 MP4（模型 {model} 写脚本，容器逐帧渲染）。\n"
+                          f"视频：/api/files/{mp4_name}\n脚本：/api/files/{html_name}")
+                set_task(task_id, status=finish_status(task_id), result=result, error=None,
+                         artifacts=json.dumps(artifacts))
+                add_event(task_id, "completed", "代码渲染完成，进入待验收")
+                add_message(task["channel_id"], "agent", agent["id"], agent["name"],
+                            f"「{task['title']}」已渲染成视频，成果在任务卡里，请总领导验收。")
                 return
 
             if adapter == "muse_relay":
@@ -1269,7 +1336,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             ok, detail = True, "mock 适配器正常"
         else:
             url_key = {"openai_compatible": "base_url", "openai_video": "base_url",
-                       "openai_image": "base_url", "muse_relay": "relay_url",
+                       "openai_image": "base_url", "code_render": "base_url",
+                       "muse_relay": "relay_url",
                        "launcher_bridge": "bridge_url", "webhook_service": "webhook_url"}[adapter]
             url = (config.get(url_key) or "").rstrip("/")
             if not url:
@@ -1280,7 +1348,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     detail = err
                 else:
                     headers = {"Authorization": f"Bearer {secret}"} if secret else {}
-                    probe = f"{url}/models" if adapter in ("openai_compatible", "openai_video", "openai_image") else url
+                    probe = f"{url}/models" if adapter in ("openai_compatible", "openai_video", "openai_image", "code_render") else url
                     try:
                         async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
                             resp = await client.get(probe, headers=headers)

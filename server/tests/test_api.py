@@ -246,3 +246,26 @@ def test_relay_gate_and_sign(monkeypatch):
     monkeypatch.setenv("RELAY_SECRET_WORKER_2", "test-secret")
     payload = relay_sign_payload("worker-2", "general", "标题", "正文")
     assert payload["auth"]["v"] == 2 and len(payload["auth"]["code"]) == 64
+
+
+def test_code_render_html_extract_and_validate():
+    from app.code_render import extract_html, validate_html
+    html = ('<!DOCTYPE html><html><body><canvas id="film" width="1280" height="720"></canvas>'
+            '<script>window.renderFrame=function(p){var c=document.getElementById("film")'
+            '.getContext("2d");c.fillStyle="#000";c.fillRect(0,0,1280,720);};</script></body></html>')
+    assert extract_html(f"好的，这是脚本：\n```html\n{html}\n```\n完成") == html
+    assert extract_html(html) == html
+    assert validate_html(html) == []
+    assert validate_html("<html><body>hi</body></html>")
+    bad = html.replace("</body>", '<script src="https://example.com/x.js"></script></body>')
+    assert any("外部资源" in p for p in validate_html(bad))
+
+
+def test_code_render_agent_create_and_ping_missing(client, auth):
+    r = client.post("/api/agents", headers=auth, json={
+        "name": "渲染组", "adapter": "code_render", "tags": ["video"],
+        "config": {"base_url": "http://127.0.0.1:9/v1", "model": "example-model", "duration": 15}})
+    assert r.status_code == 200, r.text
+    aid = r.json()["id"]
+    r = client.post(f"/api/agents/{aid}/ping", headers=auth)
+    assert r.status_code == 200 and r.json()["ok"] is False
