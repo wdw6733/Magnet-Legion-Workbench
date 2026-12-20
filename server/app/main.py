@@ -9,6 +9,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
+import math
 import os
 import pathlib
 import secrets
@@ -27,6 +29,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
+
+logger = logging.getLogger(__name__)
 
 ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "code_render", "muse_relay", "launcher_bridge", "webhook_service", "container_agent", "mock"}
 # 红线关键词：命中进 pending_approval（对外发布/付款/删数据/明文凭据/危险命令）
@@ -193,6 +197,11 @@ CREATE TABLE IF NOT EXISTS task_events(
 CREATE TABLE IF NOT EXISTS memories(
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT DEFAULT '',
   source_task_id INTEGER, channel_id INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS ledger(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER,
+  kind TEXT NOT NULL, amount REAL NOT NULL, note TEXT DEFAULT '',
+  entry_date TEXT NOT NULL, created_at TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS schedules(
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT DEFAULT '',
   channel_id INTEGER NOT NULL, agent_id INTEGER,
@@ -710,6 +719,129 @@ def build_daily_report(tasks: list[dict], checklist: list[dict],
             "text": text}
 
 
+# ---------------------------------------------------------------- OPC 第3批纯函数
+LEDGER_KINDS = {"income", "cost"}
+NOTIFY_EVENTS = ("done", "blocked", "pending_approval")
+NOTIFY_FORMATS = {"feishu", "wecom", "generic"}
+NOTIFY_EVENT_LABEL = {"done": "✅ 任务完成", "blocked": "⚠ 任务阻塞",
+                      "pending_approval": "⏳ 任务待审批", "test": "🔔 通知测试"}
+
+
+def _money(v: Any) -> float:
+    try:
+        return round(float(v or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def compute_business_summary(channels: list[dict], tasks: list[dict],
+                             ledger: list[dict], month: str) -> dict:
+    """经营看板汇总：本月（entry_date 前缀 YYYY-MM）收支 + 每频道任务四类计数。
+    待办=queued/pending_approval，进行中=claimed/running/review（待验收仍在推进），
+    已完成=done，阻塞=blocked；failed/cancelled 不计。channel_id 为空的账目进 unassigned，
+    但仍计入本月总收入/成本/净额。"""
+    def blank():
+        return {"income": 0.0, "cost": 0.0, "net": 0.0}
+    rows = {}
+    for c in channels:
+        rows[c["id"]] = {"channel_id": c["id"], "name": c.get("name"),
+                         "icon": c.get("icon") or "", **blank(),
+                         "tasks": {"todo": 0, "doing": 0, "done": 0, "blocked": 0}}
+    unassigned = blank()
+    total = blank()
+    for e in ledger:
+        if not str(e.get("entry_date") or "").startswith(month):
+            continue
+        kind = e.get("kind")
+        if kind not in LEDGER_KINDS:
+            continue
+        amt = _money(e.get("amount"))
+        bucket = rows.get(e.get("channel_id"))
+        target = bucket if bucket is not None else unassigned
+        target[kind] = _money(target[kind] + amt)
+        total[kind] = _money(total[kind] + amt)
+    status_bucket = {"queued": "todo", "pending_approval": "todo",
+                     "claimed": "doing", "running": "doing", "review": "doing",
+                     "done": "done", "blocked": "blocked"}
+    for t in tasks:
+        row = rows.get(t.get("channel_id"))
+        b = status_bucket.get(t.get("status"))
+        if row is not None and b:
+            row["tasks"][b] += 1
+    for bucket in [*rows.values(), unassigned, total]:
+        bucket["net"] = _money(bucket["income"] - bucket["cost"])
+    return {"month": month, "income": total["income"], "cost": total["cost"],
+            "net": total["net"], "channels": list(rows.values()),
+            "unassigned": unassigned}
+
+
+def normalize_notify_settings(raw: Any) -> dict:
+    """归一通知设置：{webhook_url, format, events:{done/blocked/pending_approval: bool}}。
+    events 也接受列表（勾选的事件名）；format 不合法回退 generic；默认三事件全开。"""
+    raw = raw if isinstance(raw, dict) else {}
+    fmt = str(raw.get("format") or "generic").strip().lower()
+    if fmt not in NOTIFY_FORMATS:
+        fmt = "generic"
+    ev_raw = raw.get("events")
+    events = {}
+    for name in NOTIFY_EVENTS:
+        if isinstance(ev_raw, dict):
+            events[name] = bool(ev_raw.get(name, True))
+        elif isinstance(ev_raw, (list, tuple, set)):
+            events[name] = name in ev_raw
+        else:
+            events[name] = True
+    return {"webhook_url": str(raw.get("webhook_url") or "").strip(),
+            "format": fmt, "events": events}
+
+
+def mask_webhook_url(url: str) -> str:
+    """脱敏显示：只留 scheme://host，路径/查询（常含令牌）一律遮掉。"""
+    u = (url or "").strip()
+    if not u:
+        return ""
+    from urllib.parse import urlparse
+    parsed = urlparse(u)
+    if parsed.scheme and parsed.hostname:
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{parsed.hostname}{port}/***"
+    return "***已配置***"
+
+
+def build_notify_payload(fmt: str, event: str, title: str, text: str) -> dict:
+    """三种 webhook 格式的请求体。飞书/企微是纯文本消息，generic 带 event/title/text。"""
+    body_text = f"{title}\n{text}" if text and text != title else title
+    if fmt == "feishu":
+        return {"msg_type": "text", "content": {"text": body_text}}
+    if fmt == "wecom":
+        return {"msgtype": "text", "text": {"content": body_text}}
+    return {"event": event, "title": title, "text": text}
+
+
+def notify_text_for_task(event: str, task: dict,
+                         channel_name: Optional[str] = None) -> tuple[str, str]:
+    label = NOTIFY_EVENT_LABEL.get(event, event)
+    title = f"{label}：#{task.get('id')} {task.get('title') or ''}".strip()
+    lines = []
+    if channel_name:
+        lines.append(f"频道：{channel_name}")
+    detail = ""
+    if event == "done":
+        detail = (task.get("result") or "").strip()
+    elif event == "blocked":
+        detail = (task.get("error") or "").strip()
+    if detail:
+        lines.append(detail[:500])
+    return title, "\n".join(lines)
+
+
+def post_webhook(url: str, payload: dict) -> int:
+    """同步发一条 webhook，返回 HTTP 状态码；异常向上抛（调用方决定记日志/报错）。"""
+    resp = httpx.post(url, json=payload, timeout=10, verify=tls_verify(url))
+    return resp.status_code
+
+
+
 def pub_schedule(r: dict, channel_name: Optional[str] = None,
                  agent_name: Optional[str] = None) -> dict:
     return {"id": r["id"], "title": r["title"], "body": r.get("body") or "",
@@ -919,6 +1051,26 @@ class SchedulePatch(BaseModel):
     enabled: Optional[bool] = None
 
 
+class LedgerIn(BaseModel):
+    channel_id: Optional[int] = None
+    kind: str  # income | cost
+    amount: float
+    note: str = ""
+    entry_date: Optional[str] = None  # YYYY-MM-DD，缺省今天（本地时区）
+
+class LedgerPatch(BaseModel):
+    channel_id: Optional[int] = None  # 传 null 清除归属
+    kind: Optional[str] = None
+    amount: Optional[float] = None
+    note: Optional[str] = None
+    entry_date: Optional[str] = None
+
+class NotifySettingsIn(BaseModel):
+    webhook_url: Optional[str] = None  # 省略=保留已配置；空串=清除
+    format: Optional[str] = None  # feishu | wecom | generic
+    events: Optional[Any] = None  # {done:bool,...} 或勾选事件名列表
+
+
 # ---------------------------------------------------------------- app factory
 def create_app(data_dir: Optional[str] = None) -> FastAPI:
     data_dir = data_dir or os.environ.get("DATA_DIR", "/data")
@@ -976,6 +1128,60 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("INSERT INTO task_events(task_id,kind,detail,created_at) VALUES(?,?,?,?)",
              (task_id, kind, detail[:2000], now_iso()))
 
+
+    # ---------- 对外通知（webhook） ----------
+    def get_notify_settings() -> dict:
+        row = db.one("SELECT value FROM settings WHERE key='notify'")
+        return normalize_notify_settings(jload(row["value"], {}) if row else {})
+
+    def save_notify_settings(cfg: dict) -> dict:
+        cfg = normalize_notify_settings(cfg)
+        db.x("INSERT INTO settings(key,value) VALUES('notify',?)"
+             " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             (json.dumps(cfg),))
+        return cfg
+
+    def pub_notify_settings(cfg: dict) -> dict:
+        url = cfg.get("webhook_url") or ""
+        return {"configured": bool(url), "webhook_url_masked": mask_webhook_url(url),
+                "format": cfg.get("format") or "generic",
+                "events": cfg.get("events") or {}}
+
+    def send_notify(event: str, title: str, text: str) -> bool:
+        """按已存设置发一条；未配置/事件未勾选返回 False。失败只记日志不抛。"""
+        cfg = get_notify_settings()
+        url = cfg["webhook_url"]
+        if not url:
+            return False
+        if event in NOTIFY_EVENTS and not cfg["events"].get(event, True):
+            return False
+        try:
+            status = post_webhook(url, build_notify_payload(cfg["format"], event, title, text))
+            if status >= 400:
+                logger.warning("notify webhook %s returned HTTP %s", event, status)
+                return False
+            return True
+        except Exception as e:  # noqa: BLE001 - 通知失败绝不阻塞任务流转
+            logger.warning("notify webhook %s failed: %s", event, type(e).__name__)
+            return False
+
+    def schedule_notify(event: str, task: dict) -> None:
+        """异步推送：有事件循环走 create_task(to_thread)，否则起守护线程。"""
+        if event not in NOTIFY_EVENTS:
+            return
+        ch = db.one("SELECT name FROM channels WHERE id=?", (task.get("channel_id"),))
+        title, text = notify_text_for_task(event, task, ch["name"] if ch else None)
+        def _run():
+            send_notify(event, title, text)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.create_task(asyncio.to_thread(_run))
+        else:
+            threading.Thread(target=_run, daemon=True, name=f"notify-{event}").start()
+
     def get_task(task_id: int) -> dict:
         r = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
         if not r:
@@ -992,6 +1198,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         return "review"
 
     def set_task(task_id: int, **fields: Any) -> dict:
+        prev = db.one("SELECT status FROM tasks WHERE id=?", (task_id,))
         fields["updated_at"] = now_iso()
         if fields.get("status") == "done" and not fields.get("finished_at"):
             fields["finished_at"] = fields["updated_at"]
@@ -1005,6 +1212,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             except Exception:
                 pass
         publish("task.updated", pub_task(db, r))
+        new_status = fields.get("status")
+        if new_status in NOTIFY_EVENTS and (not prev or prev["status"] != new_status):
+            schedule_notify(new_status, r)
         return r
 
     def require_auth(authorization: str = Header(default="")) -> None:
@@ -2039,6 +2249,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                         f"⚠️ 任务「{body.title}」命中红线（发布/付款/删除/凭据/危险命令）或标记需审批，"
                         "已进待审批，批准后才派发。")
             publish("approval.requested", pub_task(db, task))
+            schedule_notify("pending_approval", task)
             return pub_task(db, task)
         return pub_task(db, dispatch(task, bg))
 
@@ -2615,6 +2826,136 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             "pending_approval": db.one("SELECT COUNT(*) c FROM tasks WHERE status='pending_approval'")["c"],
             "agents": [pub_agent(db, r) for r in db.q("SELECT * FROM agents ORDER BY id")],
         }
+
+
+    # ---------- 经营看板（账本） ----------
+    def pub_ledger(r: dict) -> dict:
+        ch = db.one("SELECT name FROM channels WHERE id=?", (r["channel_id"],)) \
+            if r.get("channel_id") else None
+        return {"id": r["id"], "channel_id": r.get("channel_id"),
+                "channel_name": ch["name"] if ch else None,
+                "kind": r["kind"], "amount": _money(r["amount"]),
+                "note": r.get("note") or "", "entry_date": r["entry_date"],
+                "created_at": r.get("created_at")}
+
+    def validate_ledger(kind, amount, entry_date, channel_id) -> tuple[str, float, str]:
+        if kind not in LEDGER_KINDS:
+            raise HTTPException(400, "kind must be income|cost")
+        try:
+            amt = float(amount)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "amount 必须是数字")
+        if not math.isfinite(amt) or amt <= 0:
+            raise HTTPException(400, "amount 必须大于 0")
+        day = (entry_date or "").strip() or datetime.now(workbench_tz()).date().isoformat()
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, "entry_date 格式应为 YYYY-MM-DD")
+        if channel_id is not None and not db.one(
+                "SELECT id FROM channels WHERE id=?", (channel_id,)):
+            raise HTTPException(404, "channel not found")
+        return kind, round(amt, 2), day
+
+    @app.get("/api/ledger", dependencies=[Depends(require_auth)])
+    def list_ledger(month: str = "", channel_id: Optional[int] = None):
+        sql, args = "SELECT * FROM ledger WHERE 1=1", []
+        if (month or "").strip():
+            if not _re_mod.match(r"^\d{4}-\d{2}$", month.strip()):
+                raise HTTPException(400, "month 格式应为 YYYY-MM")
+            sql += " AND substr(entry_date,1,7)=?"; args.append(month.strip())
+        if channel_id is not None:
+            sql += " AND channel_id=?"; args.append(channel_id)
+        sql += " ORDER BY entry_date DESC, id DESC"
+        return [pub_ledger(r) for r in db.q(sql, tuple(args))]
+
+    @app.post("/api/ledger", dependencies=[Depends(require_auth)])
+    def create_ledger(body: LedgerIn):
+        kind, amt, day = validate_ledger(body.kind, body.amount,
+                                         body.entry_date, body.channel_id)
+        lid = db.x("INSERT INTO ledger(channel_id,kind,amount,note,entry_date,created_at)"
+                   " VALUES(?,?,?,?,?,?)",
+                   (body.channel_id, kind, amt, (body.note or "").strip()[:500],
+                    day, now_iso()))
+        publish("ledger.updated", {"id": lid})
+        return pub_ledger(db.one("SELECT * FROM ledger WHERE id=?", (lid,)))
+
+    @app.patch("/api/ledger/{lid}", dependencies=[Depends(require_auth)])
+    def patch_ledger(lid: int, body: LedgerPatch):
+        r = db.one("SELECT * FROM ledger WHERE id=?", (lid,))
+        if not r:
+            raise HTTPException(404, "ledger entry not found")
+        merged = dict(r)
+        for k in ("kind", "amount", "note", "entry_date"):
+            if getattr(body, k) is not None:
+                merged[k] = getattr(body, k)
+        if "channel_id" in body.model_fields_set:
+            merged["channel_id"] = body.channel_id
+        kind, amt, day = validate_ledger(merged["kind"], merged["amount"],
+                                         merged["entry_date"], merged.get("channel_id"))
+        db.x("UPDATE ledger SET channel_id=?,kind=?,amount=?,note=?,entry_date=? WHERE id=?",
+             (merged.get("channel_id"), kind, amt,
+              str(merged.get("note") or "").strip()[:500], day, lid))
+        publish("ledger.updated", {"id": lid})
+        return pub_ledger(db.one("SELECT * FROM ledger WHERE id=?", (lid,)))
+
+    @app.delete("/api/ledger/{lid}", dependencies=[Depends(require_auth)])
+    def delete_ledger(lid: int):
+        if not db.one("SELECT id FROM ledger WHERE id=?", (lid,)):
+            raise HTTPException(404, "ledger entry not found")
+        db.x("DELETE FROM ledger WHERE id=?", (lid,))
+        publish("ledger.updated", {"id": lid})
+        return {"ok": True}
+
+    @app.get("/api/business/summary", dependencies=[Depends(require_auth)])
+    def business_summary(month: str = ""):
+        m = (month or "").strip() or datetime.now(workbench_tz()).strftime("%Y-%m")
+        if not _re_mod.match(r"^\d{4}-(0[1-9]|1[0-2])$", m):
+            raise HTTPException(400, "month 格式应为 YYYY-MM")
+        return compute_business_summary(
+            db.q("SELECT id,name,icon FROM channels ORDER BY sort,id"),
+            db.q("SELECT channel_id,status FROM tasks"),
+            db.q("SELECT channel_id,kind,amount,entry_date FROM ledger"
+                 " WHERE substr(entry_date,1,7)=?", (m,)), m)
+
+    # ---------- 对外通知设置 ----------
+    @app.get("/api/settings/notify", dependencies=[Depends(require_auth)])
+    def get_notify():
+        return pub_notify_settings(get_notify_settings())
+
+    @app.put("/api/settings/notify", dependencies=[Depends(require_auth)])
+    def put_notify(body: NotifySettingsIn):
+        cfg = get_notify_settings()
+        if "webhook_url" in body.model_fields_set and body.webhook_url is not None:
+            url = body.webhook_url.strip()
+            if url and not _re_mod.match(r"^https?://[^\s/]+", url):
+                raise HTTPException(400, "webhook_url 必须是 http(s):// 开头的地址")
+            cfg["webhook_url"] = url  # 空串=清除
+        if body.format is not None:
+            fmt = body.format.strip().lower()
+            if fmt not in NOTIFY_FORMATS:
+                raise HTTPException(400, "format must be feishu|wecom|generic")
+            cfg["format"] = fmt
+        if body.events is not None:
+            cfg["events"] = normalize_notify_settings({"events": body.events})["events"]
+        return pub_notify_settings(save_notify_settings(cfg))
+
+    @app.post("/api/settings/notify/test", dependencies=[Depends(require_auth)])
+    def test_notify():
+        cfg = get_notify_settings()
+        if not cfg["webhook_url"]:
+            raise HTTPException(400, "尚未配置 webhook 地址，先保存再发测试")
+        title = "🔔 Agent军团工作台通知测试"
+        text = "这是一条测试消息：收到说明对外通知已通。任务完成/阻塞/待审批时会按勾选推送。"
+        try:
+            status = post_webhook(cfg["webhook_url"],
+                                  build_notify_payload(cfg["format"], "test", title, text))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("notify test failed: %s", type(e).__name__)
+            raise HTTPException(502, f"测试消息发送失败（{type(e).__name__}），检查地址与网络")
+        if status >= 400:
+            raise HTTPException(502, f"webhook 返回 HTTP {status}，检查地址/格式是否对")
+        return {"ok": True, "status": status, "format": cfg["format"]}
 
     # ---------- static SPA (optional) ----------
     static_dir = Path(os.environ.get("STATIC_DIR", "/app/static"))

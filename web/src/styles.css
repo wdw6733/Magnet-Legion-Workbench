@@ -543,3 +543,13 @@ a { color: var(--accent); }
 .check-detail-siblings { margin-top: 8px; }
 .check-sibling-row { display: flex; flex-wrap: wrap; gap: 6px; max-height: 96px; overflow-y: auto; }
 .check-sibling-row .check-sibling { padding: 4px 8px; font-size: 12px; }
+
+/* 经营看板 / 通知设置 */
+.biz-summary-bar { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; font-weight: 650; }
+.biz-income { color: var(--green, #4ade80); }
+.biz-cost { color: var(--red, #f87171); }
+.biz-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+.biz-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
+.biz-card-head { font-weight: 650; word-break: break-word; }
+.biz-card-tasks, .biz-card-money { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.notify-event-check { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }

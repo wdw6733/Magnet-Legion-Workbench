@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type MemoryItem, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
+  ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type BusinessSummary, type LedgerEntry, type MemoryItem, type NotifyFormat, type NotifySettings, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
 import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot, quotaText } from './components';
 
@@ -29,6 +29,8 @@ export default function App() {
   const [perfOpen, setPerfOpen] = useState(false);
   const [schedOpen, setSchedOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
+  const [businessOpen, setBusinessOpen] = useState(false);
+  const [notifyOpen, setNotifyOpen] = useState(false);
   const [fold, setFold] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem('legion-fold') || '{}'); } catch { return {}; }
   });
@@ -322,6 +324,14 @@ export default function App() {
             <button className="fold-btn" onClick={() => { setReportOpen(true); setSidebarOpen(false); }}>📰 每日战报</button>
             <button className="link-btn" onClick={() => { setReportOpen(true); setSidebarOpen(false); }}>查看</button>
           </div>
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setBusinessOpen(true); setSidebarOpen(false); }}>💼 经营看板</button>
+            <button className="link-btn" onClick={() => { setBusinessOpen(true); setSidebarOpen(false); }}>查看</button>
+          </div>
+          <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setNotifyOpen(true); setSidebarOpen(false); }}>🔔 通知设置</button>
+            <button className="link-btn" onClick={() => { setNotifyOpen(true); setSidebarOpen(false); }}>设置</button>
+          </div>
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
@@ -442,6 +452,13 @@ export default function App() {
       )}
       {reportOpen && (
         <ReportModal notify={notify} onClose={() => setReportOpen(false)} />
+      )}
+      {businessOpen && (
+        <BusinessModal channels={channels} channelId={channelId}
+          notify={notify} onClose={() => setBusinessOpen(false)} />
+      )}
+      {notifyOpen && (
+        <NotifyModal notify={notify} onClose={() => setNotifyOpen(false)} />
       )}
       {importOpen && (
         <ImportModal channels={channels} channelId={channelId} notify={notify}
@@ -1183,6 +1200,266 @@ function ReportModal({ notify, onClose }: {
     </Modal>
   );
 }
+
+/* ---------------- 经营看板 ---------------- */
+
+const money = (v: number) => `${v < 0 ? '-' : ''}¥${Math.abs(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`;
+
+function BusinessModal({ channels, channelId, notify, onClose }: {
+  channels: Channel[]; channelId: number | null;
+  notify: (m: string, e?: boolean) => void; onClose: () => void;
+}) {
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const [summary, setSummary] = useState<BusinessSummary | null>(null);
+  const [entries, setEntries] = useState<LedgerEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [cid, setCid] = useState<number>(channelId ?? 0);
+  const [kind, setKind] = useState<'income' | 'cost'>('income');
+  const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
+  const [entryDate, setEntryDate] = useState(todayStr);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [sum, list] = await Promise.all([api.businessSummary(), api.ledger()]);
+      setSummary(sum);
+      setEntries(list.filter((e) => e.entry_date.startsWith(sum.month)));
+    } catch (e) { notify(e instanceof Error ? e.message : '加载经营看板失败', true); }
+    finally { setLoading(false); }
+  }, [notify]);
+  useEffect(() => { void load(); }, [load]);
+
+  async function add() {
+    const amt = Number(amount);
+    if (!amt || amt <= 0) return notify('金额要大于 0', true);
+    setBusy(true);
+    try {
+      await api.createLedger({
+        channel_id: cid || null, kind, amount: amt,
+        note: note.trim(), entry_date: entryDate || todayStr,
+      });
+      setAmount(''); setNote('');
+      notify(kind === 'income' ? '已记一笔收入' : '已记一笔成本');
+      void load();
+    } catch (e) { notify(e instanceof Error ? e.message : '记账失败', true); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <Modal title="💼 经营看板" onClose={onClose} wide>
+      {loading && <div className="empty-hint">加载中…</div>}
+      {!loading && summary && (
+        <div className="opc-form">
+          <div className="biz-summary-bar">
+            <span>{summary.month} 本月</span>
+            <span className="biz-income">收入 {money(summary.income)}</span>
+            <span className="biz-cost">成本 {money(summary.cost)}</span>
+            <span className={summary.net >= 0 ? 'biz-income' : 'biz-cost'}>
+              净额 {money(summary.net)}</span>
+          </div>
+          <div className="biz-cards">
+            {summary.channels.map((c) => (
+              <div key={c.channel_id} className="biz-card">
+                <div className="biz-card-head">{c.icon || '💬'} {c.name}</div>
+                <div className="biz-card-tasks">
+                  <span>待办 {c.tasks.todo}</span>
+                  <span>进行中 {c.tasks.doing}</span>
+                  <span>已完成 {c.tasks.done}</span>
+                  <span className={c.tasks.blocked ? 'biz-cost' : ''}>阻塞 {c.tasks.blocked}</span>
+                </div>
+                <div className="biz-card-money">
+                  <span className="biz-income">收 {money(c.income)}</span>
+                  <span className="biz-cost">支 {money(c.cost)}</span>
+                  <span className={c.net >= 0 ? 'biz-income' : 'biz-cost'}>净 {money(c.net)}</span>
+                </div>
+              </div>
+            ))}
+            {(summary.unassigned.income > 0 || summary.unassigned.cost > 0) && (
+              <div className="biz-card">
+                <div className="biz-card-head">🧾 未归属频道</div>
+                <div className="biz-card-money">
+                  <span className="biz-income">收 {money(summary.unassigned.income)}</span>
+                  <span className="biz-cost">支 {money(summary.unassigned.cost)}</span>
+                  <span className={summary.unassigned.net >= 0 ? 'biz-income' : 'biz-cost'}>
+                    净 {money(summary.unassigned.net)}</span>
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="opc-add-memory">
+            <div className="check-detail-sec-title">记一笔</div>
+            <div className="form-row">
+              <label>频道（业务线）
+                <select value={cid} onChange={(e) => setCid(Number(e.target.value))}>
+                  <option value={0}>未归属</option>
+                  {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </label>
+              <label>类型
+                <select value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}>
+                  <option value="income">收入</option>
+                  <option value="cost">成本</option>
+                </select>
+              </label>
+              <label>金额（元）
+                <input type="number" min="0" step="0.01" value={amount}
+                  placeholder="如 1200" onChange={(e) => setAmount(e.target.value)} />
+              </label>
+              <label>日期
+                <input type="date" value={entryDate}
+                  onChange={(e) => setEntryDate(e.target.value)} />
+              </label>
+            </div>
+            <input value={note} placeholder="备注，如：小区佣金 / 服务器月费"
+              onChange={(e) => setNote(e.target.value)} />
+            <div className="form-row opc-add-row">
+              <span />
+              <button className="btn btn-primary" disabled={busy} onClick={() => void add()}>
+                {busy ? '记账中…' : '＋ 记一笔'}
+              </button>
+            </div>
+          </div>
+          <div className="opc-items">
+            <div className="check-detail-sec-title">本月条目（{entries.length}）</div>
+            {entries.length === 0 && <div className="empty-hint">本月还没记账，在上方记第一笔。</div>}
+            {entries.map((e) => (
+              <div key={e.id} className="opc-item">
+                <div className="opc-item-head">
+                  <span className={e.kind === 'income' ? 'biz-income' : 'biz-cost'}>
+                    {e.kind === 'income' ? '＋' : '－'}{money(e.amount)}</span>
+                  <span className="tag-chip">{e.channel_name || '未归属'}</span>
+                  <span className="opc-memory-title">{e.note || '（无备注）'}</span>
+                  <span className="opc-memory-time">{e.entry_date}</span>
+                  <button className="btn btn-sm btn-ghost-danger" onClick={async () => {
+                    if (!window.confirm(`删除这笔${e.kind === 'income' ? '收入' : '成本'} ${money(e.amount)}？`)) return;
+                    try { await api.deleteLedger(e.id); notify('已删除'); void load(); }
+                    catch (err) { notify(err instanceof Error ? err.message : '删除失败', true); }
+                  }}>删除</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="form-actions"><button className="btn" onClick={onClose}>关闭</button></div>
+    </Modal>
+  );
+}
+
+/* ---------------- 对外通知设置 ---------------- */
+
+const NOTIFY_EVENT_LABELS: { key: keyof NotifySettings['events']; label: string }[] = [
+  { key: 'done', label: '✅ 任务完成' },
+  { key: 'blocked', label: '⚠ 任务阻塞' },
+  { key: 'pending_approval', label: '⏳ 待审批' },
+];
+
+function NotifyModal({ notify, onClose }: {
+  notify: (m: string, e?: boolean) => void; onClose: () => void;
+}) {
+  const [cfg, setCfg] = useState<NotifySettings | null>(null);
+  const [url, setUrl] = useState('');
+  const [format, setFormat] = useState<NotifyFormat>('generic');
+  const [events, setEvents] = useState<NotifySettings['events']>(
+    { done: true, blocked: true, pending_approval: true });
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const c = await api.notifySettings();
+        setCfg(c); setFormat(c.format); setEvents(c.events);
+      } catch (e) { notify(e instanceof Error ? e.message : '加载通知设置失败', true); }
+    })();
+  }, [notify]);
+
+  async function save() {
+    setBusy(true);
+    try {
+      // 地址框留空 = 保留已配置地址（只改格式/事件）；填了才覆盖
+      const c = await api.saveNotifySettings({
+        ...(url.trim() ? { webhook_url: url.trim() } : {}),
+        format, events,
+      });
+      setCfg(c); setUrl('');
+      notify(c.configured ? '通知设置已保存' : '已保存（尚未配置 webhook 地址）');
+    } catch (e) { notify(e instanceof Error ? e.message : '保存失败', true); }
+    finally { setBusy(false); }
+  }
+
+  async function clearUrl() {
+    if (!window.confirm('清除已配置的 webhook 地址？之后不再对外推送。')) return;
+    setBusy(true);
+    try {
+      const c = await api.saveNotifySettings({ webhook_url: '', format, events });
+      setCfg(c); setUrl('');
+      notify('已清除 webhook 地址');
+    } catch (e) { notify(e instanceof Error ? e.message : '清除失败', true); }
+    finally { setBusy(false); }
+  }
+
+  async function sendTest() {
+    setBusy(true);
+    try {
+      const r = await api.testNotify();
+      notify(`测试消息已发出（HTTP ${r.status}），去群里看收到没有`);
+    } catch (e) { notify(e instanceof Error ? e.message : '测试发送失败', true); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <Modal title="🔔 通知设置" onClose={onClose}>
+      <div className="opc-form">
+        <p className="modal-hint">
+          任务状态变化时推送到飞书 / 企业微信群机器人，或任意 generic webhook。
+          地址只存服务器、界面只显示脱敏版；推送失败只记日志，不影响任务。
+        </p>
+        {cfg?.configured && (
+          <p className="modal-hint">已配置：{cfg.webhook_url_masked}（地址框留空保存不会改它）</p>
+        )}
+        <label>Webhook 地址{cfg?.configured ? '（填新地址才覆盖）' : ''}
+          <input value={url} placeholder="https://…（飞书/企微群机器人 webhook）"
+            onChange={(e) => setUrl(e.target.value)} />
+        </label>
+        <label>格式
+          <select value={format} onChange={(e) => setFormat(e.target.value as NotifyFormat)}>
+            <option value="feishu">飞书群机器人</option>
+            <option value="wecom">企业微信群机器人</option>
+            <option value="generic">generic（JSON：event/title/text）</option>
+          </select>
+        </label>
+        <div>
+          <div className="check-detail-sec-title">推送事件</div>
+          <div className="biz-card-tasks">
+            {NOTIFY_EVENT_LABELS.map(({ key, label }) => (
+              <label key={key} className="notify-event-check">
+                <input type="checkbox" checked={events[key]}
+                  onChange={(e) => setEvents({ ...events, [key]: e.target.checked })} />
+                {label}
+              </label>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="form-actions">
+        {cfg?.configured && (
+          <button className="btn btn-ghost-danger" disabled={busy}
+            onClick={() => void clearUrl()}>清除地址</button>
+        )}
+        <button className="btn" disabled={busy || !cfg?.configured}
+          title={cfg?.configured ? '用已保存的地址/格式发一条测试' : '先保存地址再发测试'}
+          onClick={() => void sendTest()}>发测试消息</button>
+        <button className="btn" onClick={onClose}>关闭</button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => void save()}>
+          {busy ? '保存中…' : '保存'}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 
 function ImportModal({ channels, channelId, notify, onClose, onDone }: {
   channels: Channel[]; channelId: number | null;

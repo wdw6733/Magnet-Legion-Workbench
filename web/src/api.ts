@@ -175,6 +175,31 @@ export interface DailyReport {
   text: string;
 }
 
+export interface LedgerEntry {
+  id: number; channel_id?: number | null; channel_name?: string | null;
+  kind: 'income' | 'cost'; amount: number; note?: string;
+  entry_date: string; created_at?: string;
+}
+
+export interface BusinessChannel {
+  channel_id: number; name: string; icon?: string;
+  income: number; cost: number; net: number;
+  tasks: { todo: number; doing: number; done: number; blocked: number };
+}
+
+export interface BusinessSummary {
+  month: string; income: number; cost: number; net: number;
+  channels: BusinessChannel[];
+  unassigned: { income: number; cost: number; net: number };
+}
+
+export type NotifyFormat = 'feishu' | 'wecom' | 'generic';
+export interface NotifySettings {
+  configured: boolean; webhook_url_masked: string;
+  format: NotifyFormat;
+  events: { done: boolean; blocked: boolean; pending_approval: boolean };
+}
+
 const TOKEN_KEY = 'mlw_token';
 const SERVER_KEY = 'server_url';
 
@@ -244,6 +269,8 @@ async function request<T>(path: string, init?: RequestInit & { timeoutMs?: numbe
 
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+const put = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: 'PUT', body: JSON.stringify(body) });
 const patch = <T>(path: string, body: unknown) =>
   request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
 const del = <T>(path: string) => request<T>(path, { method: 'DELETE' });
@@ -364,6 +391,23 @@ export const api = {
   updateSchedule: (id: number, body: Partial<Schedule>) =>
     patch<Schedule>(`/schedules/${id}`, body),
   deleteSchedule: (id: number) => del<{ ok: boolean }>(`/schedules/${id}`),
+
+
+  // 经营看板（账本）
+  ledger: (month?: string) =>
+    request<LedgerEntry[]>(`/ledger${month ? `?month=${encodeURIComponent(month)}` : ''}`),
+  createLedger: (body: { channel_id?: number | null; kind: 'income' | 'cost';
+    amount: number; note?: string; entry_date?: string }) =>
+    post<LedgerEntry>('/ledger', body),
+  deleteLedger: (id: number) => del<{ ok: boolean }>(`/ledger/${id}`),
+  businessSummary: (month?: string) =>
+    request<BusinessSummary>(`/business/summary${month ? `?month=${encodeURIComponent(month)}` : ''}`),
+
+  // 对外通知设置（webhook 地址只回脱敏版）
+  notifySettings: () => request<NotifySettings>('/settings/notify'),
+  saveNotifySettings: (body: { webhook_url?: string; format?: NotifyFormat;
+    events?: NotifySettings['events'] }) => put<NotifySettings>('/settings/notify', body),
+  testNotify: () => post<{ ok: boolean; status: number; format: NotifyFormat }>('/settings/notify/test'),
 
   // 每日战报
   dailyReport: (date?: string) =>
