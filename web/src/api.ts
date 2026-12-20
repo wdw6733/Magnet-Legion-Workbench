@@ -73,7 +73,7 @@ export interface Skill {
 
 export interface ChecklistItem {
   id: number; title: string; note?: string; status: 'todo' | 'doing' | 'done';
-  source?: string; created_at?: string;
+  source?: string; channel_id?: number | null; created_at?: string;
 }
 
 export interface Attachment { name: string; url: string; size?: number; mime?: string }
@@ -228,7 +228,7 @@ export const api = {
     request<Skill>(`/skills/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteSkill: (id: number) => request(`/skills/${id}`, { method: 'DELETE' }),
   checklist: () => request<ChecklistItem[]>('/checklist'),
-  addChecklist: (title: string) => post<ChecklistItem>('/checklist', { title }),
+  addChecklist: (title: string, channelId?: number | null) => post<ChecklistItem>('/checklist', { title, channel_id: channelId ?? null }),
   updateChecklist: (id: number, body: Partial<ChecklistItem>) =>
     request<ChecklistItem>(`/checklist/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteChecklist: (id: number) => request(`/checklist/${id}`, { method: 'DELETE' }),

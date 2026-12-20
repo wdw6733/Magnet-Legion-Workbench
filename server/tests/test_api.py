@@ -318,3 +318,34 @@ def test_pick_bridge_account():
     acct, _ = pick_bridge_account(data, now)
     assert acct == "acct-" + "3"  # 都空闲时周额度剩余多优先
     assert pick_bridge_account({}, now)[0] == ""
+
+
+def test_checklist_channel_ownership(client, auth):
+    cid = channel_id(client, auth, "总指挥")
+    other = channel_id(client, auth, "视频创作")
+    a = client.post("/api/checklist", headers=auth,
+                    json={"title": "归总指挥", "channel_id": cid}).json()
+    b = client.post("/api/checklist", headers=auth, json={"title": "未归属项"}).json()
+    c = client.post("/api/checklist", headers=auth,
+                    json={"title": "归视频", "channel_id": other}).json()
+    assert a["channel_id"] == cid and b["channel_id"] is None
+    # 过滤：本频道 + 未归属，不含其他频道
+    titles = {i["title"] for i in client.get(
+        f"/api/checklist?channel_id={cid}", headers=auth).json()}
+    assert titles == {"归总指挥", "未归属项"}
+    # 不传返回全部
+    assert len(client.get("/api/checklist", headers=auth).json()) == 3
+    # 手动改归属 + 部分更新不冲掉 note
+    client.patch(f"/api/checklist/{b['id']}", headers=auth, json={"note": "上下文"})
+    r = client.patch(f"/api/checklist/{b['id']}", headers=auth,
+                     json={"channel_id": other}).json()
+    assert r["channel_id"] == other and r["note"] == "上下文"
+    # 改回未归属
+    r = client.patch(f"/api/checklist/{b['id']}", headers=auth,
+                     json={"channel_id": None}).json()
+    assert r["channel_id"] is None
+    # 导入带归属
+    client.post("/api/import", headers=auth,
+                json={"text": "- 导入项", "target": "checklist", "channel_id": cid})
+    items = client.get(f"/api/checklist?channel_id={cid}", headers=auth).json()
+    assert any(i["title"] == "导入项" and i["channel_id"] == cid for i in items)

@@ -186,7 +186,7 @@ CREATE TABLE IF NOT EXISTS skills(
 CREATE TABLE IF NOT EXISTS checklist(
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, note TEXT DEFAULT '',
   status TEXT DEFAULT 'todo', source TEXT DEFAULT '', sort INTEGER DEFAULT 0,
-  created_at TEXT, updated_at TEXT);
+  channel_id INTEGER, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS task_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
   kind TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT);
@@ -442,6 +442,14 @@ class ChecklistIn(BaseModel):
     note: str = ""
     status: str = "todo"
     source: str = ""
+    channel_id: Optional[int] = None
+
+class ChecklistPatch(BaseModel):
+    title: Optional[str] = None
+    note: Optional[str] = None
+    status: Optional[str] = None
+    source: Optional[str] = None
+    channel_id: Optional[int] = None
 
 class ImportIn(BaseModel):
     text: str
@@ -516,6 +524,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             db.x(f"ALTER TABLE {tbl} ADD COLUMN skill_ids TEXT DEFAULT '[]'")
     if "default_agent_id" not in [r["name"] for r in db.q("PRAGMA table_info(channels)")]:
         db.x("ALTER TABLE channels ADD COLUMN default_agent_id INTEGER")
+    if "channel_id" not in [r["name"] for r in db.q("PRAGMA table_info(checklist)")]:
+        db.x("ALTER TABLE checklist ADD COLUMN channel_id INTEGER")
     seed(db)
 
     @asynccontextmanager
@@ -1744,24 +1754,33 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     # ---------- 常态化任务清单 ----------
     @app.get("/api/checklist", dependencies=[Depends(require_auth)])
-    def list_checklist():
-        return db.q("SELECT * FROM checklist ORDER BY CASE status WHEN 'doing' THEN 0 WHEN 'todo' THEN 1 ELSE 2 END, sort, id")
+    def list_checklist(channel_id: Optional[int] = None):
+        order = "ORDER BY CASE status WHEN 'doing' THEN 0 WHEN 'todo' THEN 1 ELSE 2 END, sort, id"
+        if channel_id is None:
+            return db.q(f"SELECT * FROM checklist {order}")
+        # 指定频道：该频道归属 + 未归属（channel_id 为空）一并返回
+        return db.q(f"SELECT * FROM checklist WHERE channel_id=? OR channel_id IS NULL {order}",
+                    (channel_id,))
 
     @app.post("/api/checklist", dependencies=[Depends(require_auth)])
     def create_checklist(body: ChecklistIn):
         if not body.title.strip():
             raise HTTPException(400, "标题不能为空")
-        cid = db.x("INSERT INTO checklist(title,note,status,source,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                   (body.title.strip(), body.note, body.status, body.source, now_iso(), now_iso()))
+        cid = db.x("INSERT INTO checklist(title,note,status,source,channel_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                   (body.title.strip(), body.note, body.status, body.source, body.channel_id, now_iso(), now_iso()))
         publish("checklist.updated", {"id": cid})
         return db.one("SELECT * FROM checklist WHERE id=?", (cid,))
 
     @app.patch("/api/checklist/{cid}", dependencies=[Depends(require_auth)])
-    def update_checklist(cid: int, body: ChecklistIn):
+    def update_checklist(cid: int, body: ChecklistPatch):
         if not db.one("SELECT id FROM checklist WHERE id=?", (cid,)):
             raise HTTPException(404, "清单项不存在")
-        db.x("UPDATE checklist SET title=?,note=?,status=?,updated_at=? WHERE id=?",
-             (body.title, body.note, body.status, now_iso(), cid))
+        # 部分更新：只改请求里实际传了的字段（channel_id 传 null 即改回未归属）
+        fields = body.model_fields_set & {"title", "note", "status", "source", "channel_id"}
+        if fields:
+            sets = ", ".join(f"{f}=?" for f in sorted(fields))
+            db.x(f"UPDATE checklist SET {sets},updated_at=? WHERE id=?",
+                 tuple(getattr(body, f) for f in sorted(fields)) + (now_iso(), cid))
         publish("checklist.updated", {"id": cid})
         return db.one("SELECT * FROM checklist WHERE id=?", (cid,))
 
@@ -1841,8 +1860,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 created += 1
         else:
             for it in items[:200]:
-                db.x("INSERT INTO checklist(title,note,status,source,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                     (it["title"], it["note"], "todo", body.source, now_iso(), now_iso()))
+                db.x("INSERT INTO checklist(title,note,status,source,channel_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                     (it["title"], it["note"], "todo", body.source, body.channel_id, now_iso(), now_iso()))
                 created += 1
             publish("checklist.updated", {})
         return {"ok": True, "created": created}

@@ -129,6 +129,13 @@ export default function App() {
   }, [lastFeedKey, channelId]);
 
   const channel = channels.find((c) => c.id === channelId) || null;
+  const checklistByChannel = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const c of checklist) {
+      if (c.status !== 'done' && c.channel_id != null) m.set(c.channel_id, (m.get(c.channel_id) || 0) + 1);
+    }
+    return m;
+  }, [checklist]);
   const pendingByChannel = useMemo(() => {
     const m = new Map<number, number>();
     for (const t of allTasks) {
@@ -200,6 +207,9 @@ export default function App() {
               >
                 <span className="channel-icon">{c.icon || '💬'}</span>
                 <span className="channel-name">{c.name}</span>
+                {(checklistByChannel.get(c.id) || 0) > 0 && (
+                  <span className="channel-check-badge" title="本频道常态清单待办">📌{checklistByChannel.get(c.id)}</span>
+                )}
                 {(pendingByChannel.get(c.id) || 0) > 0 && (
                   <span className="channel-badge">{pendingByChannel.get(c.id)}</span>
                 )}
@@ -238,7 +248,7 @@ export default function App() {
           </div>)}
 
           <div className="side-section-title">
-            <button className="fold-btn" onClick={() => toggleFold('checklist')}>{fold.checklist ? '▸' : '▾'} 📌 常态清单（{checklist.filter((c) => c.status !== 'done').length} 待办）</button>
+            <button className="fold-btn" onClick={() => toggleFold('checklist')}>{fold.checklist ? '▸' : '▾'} 📌 常态清单{channel ? `·${channel.name}` : ''}（{checklist.filter((c) => c.status !== 'done' && (c.channel_id == null || c.channel_id === channelId)).length} 待办）</button>
             <span>
               <button className="link-btn" onClick={async () => {
                 if (!window.confirm('清空常态清单（进行中的保留）？')) return;
@@ -247,10 +257,11 @@ export default function App() {
               <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
             </span>
           </div>
-          {!fold.checklist && (<ChecklistPanel agents={agents} items={checklist} notify={notify} onChanged={() => void loadAll()}
+          {!fold.checklist && (<ChecklistPanel agents={agents} channels={channels} channelId={channelId} items={checklist} notify={notify} onChanged={() => void loadAll()}
             onDispatch={async (item, agentId) => {
-              if (!channel) return notify('先选频道', true);
-              await api.createTask({ channel_id: channel.id, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''),
+              const targetChannelId = item.channel_id ?? channel?.id;
+              if (!targetChannelId) return notify('先选频道', true);
+              await api.createTask({ channel_id: targetChannelId, title: item.title.slice(0, 80), body: item.title + (item.note ? `\n\n【上下文】\n${item.note}` : ''),
                 assign_mode: agentId > 0 ? 'mention' : 'auto',
                 agent_id: agentId > 0 ? agentId : undefined,
                 use_channel_default: agentId === -1 });
@@ -402,18 +413,45 @@ function TaskBoard({ tasks, channels, agents, onJump, onChanged, notify }: {
 }
 
 
-function ChecklistPanel({ agents, items, notify, onChanged, onDispatch }: {
-  agents: Agent[]; items: ChecklistItem[]; notify: (m: string, e?: boolean) => void;
+function ChecklistPanel({ agents, channels, channelId, items, notify, onChanged, onDispatch }: {
+  agents: Agent[]; channels: Channel[]; channelId: number | null; items: ChecklistItem[];
+  notify: (m: string, e?: boolean) => void;
   onChanged: () => void; onDispatch: (i: ChecklistItem, agentId: number) => Promise<void>;
 }) {
   const [draft, setDraft] = useState('');
   const [dispatchTo, setDispatchTo] = useState(-1);
   const [openNote, setOpenNote] = useState<number | null>(null);
+  const mine = items.filter((i) => i.channel_id != null && i.channel_id === channelId);
+  const unassigned = items.filter((i) => i.channel_id == null);
   async function add() {
     if (!draft.trim()) return;
-    try { await api.addChecklist(draft.trim()); setDraft(''); onChanged(); }
+    try { await api.addChecklist(draft.trim(), channelId); setDraft(''); onChanged(); }
     catch (e) { notify(e instanceof Error ? e.message : '添加失败', true); }
   }
+  const renderItem = (i: ChecklistItem) => (
+    <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''}`}>
+      <input type="checkbox" checked={i.status === 'done'}
+        onChange={async (e) => { await api.updateChecklist(i.id, { status: e.target.checked ? 'done' : 'todo' }); onChanged(); }} />
+      <span className="check-title" title={i.note || (i.source ? `来源：${i.source}` : '')}
+        onClick={() => i.note && setOpenNote(openNote === i.id ? null : i.id)}
+        style={i.note ? { cursor: 'pointer' } : undefined}>
+        {i.status === 'doing' ? '🔄 ' : ''}{i.title}{i.note ? (openNote === i.id ? ' ▾' : ' ▸') : ''}
+        {openNote === i.id && i.note && <span className="check-note">{i.note}</span>}
+      </span>
+      <select className="check-channel" title="归属频道" value={i.channel_id ?? 0}
+        onChange={async (e) => {
+          const v = Number(e.target.value);
+          await api.updateChecklist(i.id, { channel_id: v === 0 ? null : v });
+          onChanged();
+        }}>
+        <option value={0}>未归属</option>
+        {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+      {i.status !== 'done' && <button className="link-btn" title="下发为任务" onClick={() => void onDispatch(i, dispatchTo)}>下发</button>}
+      <button className="link-btn check-del" title="删除"
+        onClick={async () => { await api.deleteChecklist(i.id); onChanged(); }}>✕</button>
+    </div>
+  );
   return (
     <div className="checklist">
       <label className="check-dispatch-to">下发给
@@ -425,24 +463,16 @@ function ChecklistPanel({ agents, items, notify, onChanged, onDispatch }: {
           ))}
         </select>
       </label>
-      {items.map((i) => (
-        <div key={i.id} className={`check-item ${i.status === 'done' ? 'check-done' : ''}`}>
-          <input type="checkbox" checked={i.status === 'done'}
-            onChange={async (e) => { await api.updateChecklist(i.id, { title: i.title, status: e.target.checked ? 'done' : 'todo' }); onChanged(); }} />
-          <span className="check-title" title={i.note || (i.source ? `来源：${i.source}` : '')}
-            onClick={() => i.note && setOpenNote(openNote === i.id ? null : i.id)}
-            style={i.note ? { cursor: 'pointer' } : undefined}>
-            {i.status === 'doing' ? '🔄 ' : ''}{i.title}{i.note ? (openNote === i.id ? ' ▾' : ' ▸') : ''}
-            {openNote === i.id && i.note && <span className="check-note">{i.note}</span>}
-          </span>
-          {i.status !== 'done' && <button className="link-btn" title="下发为任务" onClick={() => void onDispatch(i, dispatchTo)}>下发</button>}
-          <button className="link-btn check-del" title="删除"
-            onClick={async () => { await api.deleteChecklist(i.id); onChanged(); }}>✕</button>
-        </div>
-      ))}
-      {items.length === 0 && <div className="empty-hint">暂无清单，手动加或点「导入」</div>}
+      {mine.map(renderItem)}
+      {mine.length === 0 && <div className="empty-hint">本频道暂无清单，下面加一条或点「导入」</div>}
+      {unassigned.length > 0 && (
+        <>
+          <div className="check-section">未归属（{unassigned.length}）· 用每条右侧下拉划分到频道</div>
+          {unassigned.map(renderItem)}
+        </>
+      )}
       <div className="check-add">
-        <input value={draft} placeholder="加一条常态任务…" onChange={(e) => setDraft(e.target.value)}
+        <input value={draft} placeholder="加一条到本频道清单…" onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter') void add(); }} />
         <button className="btn btn-sm" onClick={() => void add()}>加</button>
       </div>
@@ -487,13 +517,12 @@ function ImportModal({ channels, channelId, notify, onClose, onDone }: {
             <option value="tasks">直接建任务（自动认领）</option>
           </select>
         </label>
-        {target === 'tasks' && (
-          <label>频道
-            <select value={cid} onChange={(e) => setCid(Number(e.target.value))}>
-              {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
-          </label>
-        )}
+        <label>{target === 'tasks' ? '频道' : '归属频道'}
+          <select value={cid ?? 0} onChange={(e) => setCid(Number(e.target.value) || undefined)}>
+            {target === 'checklist' && <option value={0}>未归属</option>}
+            {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </label>
       </div>
       <div className="form-actions">
         <button className="btn" onClick={onClose}>取消</button>
