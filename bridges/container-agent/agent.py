@@ -12,7 +12,7 @@
   WORKSPACE        工作区根目录（默认 /workspace）
   AGENT_PUBLIC_URL 本服务对外地址（成果文件链接用，可空）
   TASK_TIMEOUT     单任务超时秒（默认 1800）
-  MAX_STEPS        工具循环最大步数（默认 30）
+  MAX_STEPS        工具循环最大步数（默认 50）
 """
 import json
 import os
@@ -34,7 +34,7 @@ MODEL_NAME = os.environ.get("MODEL_NAME", "")
 WORKSPACE = Path(os.environ.get("WORKSPACE", "/workspace"))
 PUBLIC_URL = os.environ.get("AGENT_PUBLIC_URL", "").rstrip("/")
 TIMEOUT = int(os.environ.get("TASK_TIMEOUT", "1800"))
-MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))
+MAX_STEPS = int(os.environ.get("MAX_STEPS", "50"))
 
 BLACKLIST = [
     r"rm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\s+/(\s|$|\*)",
@@ -126,7 +126,7 @@ SYSTEM = """你是容器智能体，在服务器容器的任务工作区里干�
 ```
 可用工具：shell(command,timeout) / write_file(path,content) / read_file(path) / list_dir(path) / http_get(url)。
 规则：先看工作区现状；产出文件放工作区；没看到工具返回的真实结果前不要声称完成；
-全部做完后输出最终总结（不要再带 tool 代码块）：做了什么、产出文件路径、验证结果。
+全部做完后输出最终总结（不要再带 tool 代码块）：直接回答用户的问题，查到什么说什么、卡在哪说清；禁止回「请看工作区」「已达最大步数」这类空话。
 危险操作（删数据/付款/发布/明文密码）不要做，说明阻塞。回答用中文。最终回复必须是纯文本中文，直接说结论；严禁任何字符画、盲文点阵、ASCII art、图案化排版，一个点阵字符都不许出现；数据用列表或表格逐行列；禁止把目录或文件列表画成图案；不要复述工具原始输出的乱码。\nSSH：容器内有 openssh-client，私钥在环境变量 SSH_KEY_PATH 指向的只读文件（默认 /secrets/id_ed25519），连接命令形如 ssh -i $SSH_KEY_PATH -p <端口> -o StrictHostKeyChecking=accept-new <用户>@<主机> '<命令>'。具体主机/端口/红线见任务上下文注入的技能，不要向用户索要连接信息。"""
 
 
@@ -156,6 +156,26 @@ def is_garbage(text: str) -> bool:
     return False
 
 
+EMPTY_FINAL = ("请看工作区", "已达最大步数", "请查看工作区", "见工作区产出")
+
+def force_final(messages, title, tool_outputs):
+    """步数耗尽/空话收尾时，强制用已收集工具结果生成直接答复（不再调工具）。"""
+    evidence = "\n\n".join(tool_outputs[-8:])[:12000] if tool_outputs else "（没有收集到工具结果）"
+    msgs = messages + [{"role": "user", "content":
+        f"停止调用工具，现在必须直接回答用户的问题「{title}」。基于下面已收集的工具结果作答："
+        f"查到什么说什么、关键数据逐行列、没查到的说清卡在哪。禁止回「请看工作区」「已达最大步数」等空话，"
+        f"禁止字符画。\n\n已收集结果：\n{evidence}"}]
+    try:
+        resp = chat(msgs)
+        out = resp["choices"][0]["message"].get("content") or ""
+        # 模型若仍想调工具/回空话，剥掉 tool 块后仍空则用证据摘要
+        out = re.sub(r"```tool.*?```", "", out, flags=re.S).strip()
+        if out and not any(x in out for x in EMPTY_FINAL) and not is_garbage(out):
+            return out
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] 强制收尾失败: {e}", flush=True)
+    return ("根据已收集到的信息回答如下（部分信息未能查全，卡点见后）：\n" + evidence[:4000])
+
 def run_task(task_id, title, body):
     task_dir = WORKSPACE / f"task-{task_id}"
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -173,7 +193,13 @@ def run_task(task_id, title, body):
                     {"role": "user", "content": f"# {title}\n\n{body}"}]
         final = ""
         tool_outputs = []
+        warned = False
         for step in range(MAX_STEPS):
+            if not warned and step >= max(MAX_STEPS - 5, 1):
+                warned = True
+                messages.append({"role": "user", "content":
+                    f"提醒：还剩约 {MAX_STEPS - step} 步。尽快收尾：能回答就直接输出最终答复，不要再开新探索；"
+                    "最终答复必须直接回答问题，禁止「请看工作区」类空话。"})
             if time.time() > deadline:
                 raise TimeoutError(f"任务超时（{TIMEOUT}s）")
             resp = chat(messages)
@@ -215,7 +241,9 @@ def run_task(task_id, title, body):
                 tool_outputs.append(f"{fn}: {out[:2000]}")
                 messages.append({"role": "tool", "tool_call_id": c.get("id", fn), "content": out[:12000]})
         else:
-            final = final or f"已达最大步数 {MAX_STEPS}，请看工作区产出。"
+            final = force_final(messages, title, tool_outputs)
+        if not final.strip() or any(x in final for x in EMPTY_FINAL):
+            final = force_final(messages, title, tool_outputs)
         # 盲文点阵/字符画过滤：要求模型重答纯文本，最多2次，仍乱码回工具原始结果摘要
         retries = 0
         while is_garbage(final) and retries < 2:
