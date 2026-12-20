@@ -369,7 +369,6 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
       if (form.skillIds.length) config.skill_ids = form.skillIds;
     } else if (form.adapter === 'launcher_bridge') {
       if (!form.baseUrl.trim()) return notify('请填拉取桥地址', true);
-      if (!form.account.trim()) return notify('请填账号名称', true);
       config = {
         bridge_url: form.baseUrl.trim().replace(/\/$/, ''),
         account: form.account.trim(),
@@ -602,7 +601,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                 <label>拉取桥地址
                   <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="http://<服务器地址>:<端口>" spellCheck={false} />
                 </label>
-                <label>账号名称
+                <label>账号名称（留空桥内自动分配）
                   <input value={form.account} onChange={(e) => setForm({ ...form, account: e.target.value })} placeholder="如：account-1" spellCheck={false} />
                 </label>
                 <p className="form-hint">桥令牌不填在这里：部署时把 BRIDGE_TOKEN 配进工作台容器环境变量，工作台自动带上。</p>
