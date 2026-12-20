@@ -566,10 +566,16 @@ function ChecklistDetail({ item, channels, agents, siblings, dispatchTo, setDisp
   const statusLabel = { todo: '待办', doing: '🔄 进行中', done: '✅ 已完成' }[item.status];
   const sections = item.note ? parseNote(item.note) : [];
   const nextStep = sections.find((s) => s.title === '下一步')?.body.trim() || '';
-  const [decision, setDecision] = useState<'do' | 'skip'>('do');
   const [instruction, setInstruction] = useState('');
-  const [deciding, setDeciding] = useState(false);
-  useEffect(() => { setDecision('do'); setInstruction(''); }, [item.id]);
+  const [deciding, setDeciding] = useState<'do' | 'skip' | null>(null);
+  useEffect(() => { setInstruction(''); setDeciding(null); }, [item.id]);
+  const decide = async (decision: 'do' | 'skip') => {
+    if (deciding) return;
+    setDeciding(decision);
+    try { await onDecide(item, dispatchTo, decision, instruction); setInstruction(''); }
+    catch (e) { notify(e instanceof Error ? e.message : '确认失败', true); }
+    finally { setDeciding(null); }
+  };
   return (
     <div className="board-body check-detail">
       <h2 className="check-detail-title">{item.title}</h2>
@@ -587,28 +593,23 @@ function ChecklistDetail({ item, channels, agents, siblings, dispatchTo, setDisp
       {item.status !== 'done' && (
         <div className="decision-box">
           <div className="check-detail-sec-title">🧭 在这里确认决策</div>
-          <div className="decision-btns">
-            <button className={`btn ${decision === 'do' ? 'btn-primary' : 'btn-ghost'}`}
-              onClick={() => setDecision('do')}>✅ 就按下一步做</button>
-            <button className={`btn ${decision === 'skip' ? 'btn-danger' : 'btn-ghost'}`}
-              onClick={() => setDecision('skip')}>❌ 不做/跳过</button>
-          </div>
-          <textarea className="decision-input" rows={2} value={instruction}
+          <textarea className="decision-input" rows={2} value={instruction} disabled={!!deciding}
             onChange={(e) => setInstruction(e.target.value)}
-            placeholder={decision === 'do'
-              ? (nextStep ? `自定义指令（留空就按下一步：${nextStep}）` : '自定义指令：具体要干的活')
-              : '不做的原因（可留空）'} />
-          <button className="btn btn-primary decision-confirm" disabled={deciding}
-            onClick={async () => {
-              setDeciding(true);
-              try { await onDecide(item, dispatchTo, decision, instruction); setInstruction(''); }
-              catch (e) { notify(e instanceof Error ? e.message : '确认失败', true); }
-              finally { setDeciding(false); }
-            }}>
-            {deciding ? '处理中…' : decision === 'do' ? '确认并下发' : '确认不做'}
-          </button>
+            placeholder={nextStep
+              ? `自定义指令（留空就按下一步：${nextStep}；点不做时可写原因）`
+              : '自定义指令：具体要干的活（点不做时可写原因）'} />
+          <div className="decision-btns">
+            <button className="btn btn-primary" disabled={!!deciding}
+              onClick={() => void decide('do')}>
+              {deciding === 'do' ? '下发中…' : '✅ 就按下一步做'}
+            </button>
+            <button className="btn btn-danger" disabled={!!deciding}
+              onClick={() => void decide('skip')}>
+              {deciding === 'skip' ? '处理中…' : '❌ 不做/跳过'}
+            </button>
+          </div>
           <div className="decision-hint">
-            {decision === 'do' ? '确认后记录决策并生成具体任务，下发给下方所选成员。' : '确认后记录决策，下一步改为「已决定不做，等新指令」。'}
+            点按钮即确认：做 = 记录决策并生成任务下发给下方所选成员；不做 = 记录决策，下一步改为「已决定不做，等新指令」。
           </div>
         </div>
       )}
