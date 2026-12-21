@@ -2587,13 +2587,29 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     def durable_reclaim():
         return {"reclaimed": durable.reclaim_expired()}
 
+    @app.post("/api/durable/tasks/{tid}/exception", dependencies=[Depends(require_auth)])
+    def durable_raise_exception(tid: int, body: dict):
+        if not durable.get_task(tid):
+            raise HTTPException(404, "not found")
+        kind = str(body.get("kind", "blocked"))
+        if kind not in ("redline", "blocked", "quota", "verify_failed"):
+            raise HTTPException(400, "kind must be redline|blocked|quota|verify_failed")
+        exc = durable.raise_exception(
+            tid, kind, str(body.get("summary", "")),
+            body.get("options") or [],
+            int(body.get("ttl_seconds", 86400)))
+        return {"exception": exc}
+
     @app.get("/api/durable/exceptions", dependencies=[Depends(require_auth)])
     def durable_exceptions(state: str = "pending"):
         return durable.list_exceptions(state)
 
     @app.post("/api/durable/exceptions/{eid}/decide", dependencies=[Depends(require_auth)])
     def durable_decide(eid: int, body: dict):
-        exc, err = durable.decide_exception(eid, body.get("decision", ""))
+        decision = body.get("decision", "")
+        if decision not in ("approved", "rejected"):
+            raise HTTPException(400, "decision must be approved|rejected")
+        exc, err = durable.decide_exception(eid, decision)
         if err:
             raise HTTPException(409, err)
         return {"exception": exc}
