@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type BusinessSummary, type LedgerEntry, type MemoryItem, type NotifyFormat, type NotifySettings, type DurableException, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
+  ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type BusinessSummary, type LedgerEntry, type MemoryItem, type NotifyFormat, type NotifySettings, type VideoQuota, type DurableException, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
 import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot, quotaText } from './components';
 
@@ -27,6 +27,7 @@ export default function App() {
   const [planOpen, setPlanOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [perfOpen, setPerfOpen] = useState(false);
+  const [vquotaOpen, setVquotaOpen] = useState(false);
   const [schedOpen, setSchedOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [businessOpen, setBusinessOpen] = useState(false);
@@ -329,6 +330,10 @@ export default function App() {
             <button className="link-btn" onClick={() => { setPerfOpen(true); setSidebarOpen(false); }}>查看</button>
           </div>
           <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setVquotaOpen(true); setSidebarOpen(false); }}>🎬 视频额度</button>
+            <button className="link-btn" onClick={() => { setVquotaOpen(true); setSidebarOpen(false); }}>查看</button>
+          </div>
+          <div className="side-section-title">
             <button className="fold-btn" onClick={() => { setSchedOpen(true); setSidebarOpen(false); }}>⏰ 定时任务</button>
             <button className="link-btn" onClick={() => { setSchedOpen(true); setSidebarOpen(false); }}>管理</button>
           </div>
@@ -456,6 +461,9 @@ export default function App() {
       )}
       {perfOpen && (
         <PerfModal notify={notify} onClose={() => setPerfOpen(false)} />
+      )}
+      {vquotaOpen && (
+        <VideoQuotaModal notify={notify} onClose={() => setVquotaOpen(false)} />
       )}
       {schedOpen && (
         <ScheduleModal channels={channels} agents={agents} channelId={channelId}
@@ -1018,6 +1026,89 @@ function PerfModal({ notify, onClose }: {
         </div>
       )}
       <div className="form-actions"><button className="btn" onClick={onClose}>关闭</button></div>
+    </Modal>
+  );
+}
+
+
+/* ---------------- 视频额度状态 ---------------- */
+
+function VideoQuotaModal({ notify, onClose }: {
+  notify: (m: string, e?: boolean) => void; onClose: () => void;
+}) {
+  const [data, setData] = useState<VideoQuota | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [url, setUrl] = useState('');
+  const [key, setKey] = useState('');
+  const load = useCallback(async () => {
+    try { setData(await api.videoQuota()); }
+    catch (e) { notify(e instanceof Error ? e.message : '加载视频额度失败', true); }
+    finally { setLoading(false); }
+  }, [notify]);
+  useEffect(() => {
+    void load();
+    const t = window.setInterval(() => void load(), 60000);
+    return () => window.clearInterval(t);
+  }, [load]);
+  const save = async () => {
+    try {
+      await api.saveVideoQuota({ quota_url: url.trim(), admin_key: key.trim() || undefined });
+      setKey(''); notify('视频额度配置已保存'); setLoading(true); void load();
+    } catch (e) { notify(e instanceof Error ? e.message : '保存失败', true); }
+  };
+  return (
+    <Modal title="🎬 视频额度" onClose={onClose} wide>
+      <p className="modal-hint">视频剩余条数上游不提供，此为冷却与用量状态，不代表还能生成几条。面板打开时每分钟自动刷新。</p>
+      {data?.quota_exhausted && (
+        <div className="vquota-alert">🔴 近 7 天有任务明确回额度上限（任务 #{data.quota_exhausted.task_id}
+          {data.quota_exhausted.at ? ` · ${fmtTime(data.quota_exhausted.at)}` : ''}）：{data.quota_exhausted.text}</div>
+      )}
+      {loading && !data ? <div className="empty-hint">加载中…</div> : !data?.configured ? (
+        <div>
+          <p className="modal-hint">尚未配置。在下方填账号池服务的 quota_url（服务根地址或完整 /admin/accounts）和 admin key；或在视频成员配置里填 quota_url / quota_admin_key。key 只存服务器、不回显。</p>
+          <div className="vquota-form">
+            <input placeholder="quota_url，如 http://服务器:端口" value={url} onChange={(e) => setUrl(e.target.value)} />
+            <input type="password" placeholder="admin key" value={key} onChange={(e) => setKey(e.target.value)} />
+            <button className="btn btn-primary" onClick={() => void save()}>保存并拉取</button>
+          </div>
+        </div>
+      ) : (
+        <div>
+          <p className="modal-hint">可用号 {data.available}/{data.total}（未冷却）· 来源 {data.source || '-'}
+            {data.fetched_at ? ` · ${fmtTime(data.fetched_at)}` : ''}</p>
+          {data.error && <div className="vquota-alert">{data.error}</div>}
+          <div className="opc-table-wrap">
+            <table className="opc-table">
+              <thead><tr><th>账号</th><th>状态</th><th>冷却恢复</th><th>24h生成</th><th>周用量</th><th>重置</th></tr></thead>
+              <tbody>
+                {data.accounts.map((a, i) => (
+                  <tr key={String(a.id ?? i)} className={a.cooling ? 'opc-row-off' : ''}>
+                    <td>{a.label}</td>
+                    <td>{a.cooling ? `🧊 冷却中${a.cooldown_reason ? `（${a.cooldown_reason}）` : ''}` : '✅ 可用'}{a.health ? ` · ${a.health}` : ''}</td>
+                    <td>{a.cooling && a.cooldown_until ? fmtTime(a.cooldown_until) : '—'}</td>
+                    <td>{a.video_24h_count ?? '—'}</td>
+                    <td>{a.weekly_pct == null ? '—' : `${a.weekly_pct}%`}</td>
+                    <td>{a.weekly_reset ?? '—'}</td>
+                  </tr>
+                ))}
+                {data.accounts.length === 0 && <tr><td colSpan={6}>暂无账号数据</td></tr>}
+              </tbody>
+            </table>
+          </div>
+          <details className="vquota-cfg">
+            <summary>改配置</summary>
+            <div className="vquota-form">
+              <input placeholder="quota_url（留空清除，改走成员配置）" value={url} onChange={(e) => setUrl(e.target.value)} />
+              <input type="password" placeholder={data.has_admin_key ? 'admin key（已存，留空不改）' : 'admin key'} value={key} onChange={(e) => setKey(e.target.value)} />
+              <button className="btn" onClick={() => void save()}>保存</button>
+            </div>
+          </details>
+        </div>
+      )}
+      <div className="form-actions">
+        <button className="btn" onClick={() => void load()}>刷新</button>
+        <button className="btn" onClick={onClose}>关闭</button>
+      </div>
     </Modal>
   );
 }

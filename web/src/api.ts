@@ -194,6 +194,20 @@ export interface BusinessSummary {
   unassigned: { income: number; cost: number; net: number };
 }
 
+export interface VideoQuotaAccount {
+  id?: number | string | null; label: string; health?: string | null;
+  cooling: boolean; cooldown_until?: string | null; cooldown_left_s?: number | null;
+  cooldown_reason?: string | null; video_24h_count?: number | null;
+  video_next_slot_at?: string | null; weekly_pct?: number | null;
+  weekly_reset?: string | null; extra_quota?: number | string | null;
+}
+export interface VideoQuota {
+  configured: boolean; source: string; has_admin_key: boolean;
+  accounts: VideoQuotaAccount[]; available: number; total: number;
+  quota_exhausted: { task_id: number; title: string; at?: string | null; text: string } | null;
+  note: string; fetched_at: string; error: string | null;
+}
+
 export type NotifyFormat = 'feishu' | 'wecom' | 'generic';
 // 例外收件箱（durable 任务抛出的待拍板项；created_at/expires_at 为 epoch 秒）
 export type DurableExceptionKind = 'redline' | 'blocked' | 'quota' | 'verify_failed';
@@ -399,6 +413,9 @@ export const api = {
 
   // 绩效/额度
   agentStats: () => request<AgentStatsResp>('/agents/stats'),
+  videoQuota: () => request<VideoQuota>('/video-quota'),
+  saveVideoQuota: (body: { quota_url?: string; admin_key?: string }) =>
+    put<{ configured: boolean; quota_url: string; has_admin_key: boolean }>('/settings/video-quota', body),
 
   // 定时/周期任务
   schedules: () => request<Schedule[]>('/schedules'),

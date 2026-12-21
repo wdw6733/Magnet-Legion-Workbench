@@ -329,7 +329,8 @@ def pub_config(config: dict) -> dict:
         lk = k.lower()
         if lk == "secret_ref" and isinstance(v, str) and (v.startswith("sk-") or len(v) > 40):
             continue
-        if lk != "secret_ref" and any(s in lk for s in ("secret", "password", "token", "api_key", "apikey")):
+        if lk != "secret_ref" and (lk == "key" or lk.endswith("_key") or
+                any(s in lk for s in ("secret", "password", "token", "api_key", "apikey"))):
             continue
         out[k] = v
     return out
@@ -608,6 +609,84 @@ def compute_agent_stats(agents: list[dict], tasks: list[dict], quota_data: Any =
                 quota_raw["load"] = _quota_summary(quota_data["load"])
     return {"date": today.isoformat(), "week_start": week_start.isoformat(),
             "agents": rows, "quota_raw": quota_raw}
+
+
+# ---------------------------------------------------------------- 视频额度状态
+QUOTA_EXHAUSTED_MARKERS = ("额度已达上限", "额度已用完", "额度耗尽", "已达上限",
+                           "quota exceeded", "quota exhausted", "rate limit exceeded")
+
+
+def quota_exhausted_text(text: Any) -> bool:
+    t = str(text or "").lower()
+    return any(m.lower() in t for m in QUOTA_EXHAUSTED_MARKERS)
+
+
+def _first(d: dict, *keys):
+    for k in keys:
+        if isinstance(d, dict) and d.get(k) not in (None, ""):
+            return d[k]
+    return None
+
+
+def normalize_video_accounts(raw: Any, now: Optional[datetime] = None) -> list[dict]:
+    """上游账号池响应归一。只取冷却/24h生成数/周用量，剔除一切凭据字段。
+    视频剩余条数上游不提供，这里绝不推算。"""
+    items = raw
+    if isinstance(raw, dict):
+        for k in ("accounts", "items", "data", "list"):
+            if isinstance(raw.get(k), list):
+                items = raw[k]
+                break
+        else:
+            items = list(raw.values()) if raw and all(isinstance(v, dict) for v in raw.values()) else []
+    if not isinstance(items, list):
+        return []
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        quota = it.get("quota") if isinstance(it.get("quota"), dict) else {}
+        cooldown_until = _first(it, "video_cooldown_until", "cooldown_until", "cooldownUntil")
+        cd_dt = parse_iso(cooldown_until) if cooldown_until else None
+        # parse_iso 无时区按本地 tz；epoch 秒也认
+        if cd_dt is None and isinstance(cooldown_until, (int, float)) and cooldown_until > 0:
+            cd_dt = datetime.fromtimestamp(cooldown_until, timezone.utc)
+        left = _first(it, "video_cooldown_left", "cooldown_left", "cooldownLeft")
+        cooling = bool(cd_dt and cd_dt > now) or (isinstance(left, (int, float)) and left > 0)
+        weekly = _first(quota, "weekly_pct", "weekly_percent", "week_pct", "used_pct",
+                        "usage_pct", "percent", "weekly_used_pct")
+        if weekly is None:
+            weekly = _first(it, "weekly_pct", "week_used_pct", "quota_pct")
+        out.append({
+            "id": _first(it, "id", "account_id"),
+            "label": str(_first(it, "label", "name", "account", "email_masked") or _first(it, "id") or "账号"),
+            "health": _first(it, "health", "status", "state"),
+            "cooling": cooling,
+            "cooldown_until": cd_dt.isoformat() if cd_dt else None,
+            "cooldown_left_s": int(left) if isinstance(left, (int, float)) else
+                (max(0, int((cd_dt - now).total_seconds())) if cd_dt else None),
+            "cooldown_reason": _first(it, "video_cooldown_reason", "cooldown_reason"),
+            "video_24h_count": _first(it, "video_24h_count", "video24h", "count_24h"),
+            "video_next_slot_at": _first(it, "video_next_slot_at", "next_slot_at"),
+            "weekly_pct": weekly,
+            "weekly_reset": _first(quota, "weekly_reset", "reset_at", "reset_date", "resets_at")
+                or _first(it, "weekly_reset", "quota_reset"),
+            "extra_quota": _first(quota, "extra", "extra_quota", "bonus"),
+        })
+    return out
+
+
+def video_quota_url(raw_url: str) -> str:
+    """quota_url 可填服务根地址或完整 /admin/accounts。"""
+    u = str(raw_url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    if u.endswith("/admin/accounts"):
+        return u
+    if u.endswith("/v1"):
+        u = u[:-3]
+    return u + "/admin/accounts"
 
 
 def parse_time_of_day(value: Any) -> Optional[dtime]:
@@ -1092,6 +1171,11 @@ class LedgerPatch(BaseModel):
     amount: Optional[float] = None
     note: Optional[str] = None
     entry_date: Optional[str] = None
+
+class VideoQuotaSettingsIn(BaseModel):
+    quota_url: Optional[str] = None  # 省略=保留；空串=清除
+    admin_key: Optional[str] = None  # 省略/空=保留已存；只存不回显
+
 
 class NotifySettingsIn(BaseModel):
     webhook_url: Optional[str] = None  # 省略=保留已配置；空串=清除
@@ -3084,6 +3168,91 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if status >= 400:
             raise HTTPException(502, f"webhook 返回 HTTP {status}，检查地址/格式是否对")
         return {"ok": True, "status": status, "format": cfg["format"]}
+
+
+    # ---------- 视频额度状态 ----------
+    def _video_quota_cfg() -> dict:
+        """配置来源：settings.video_quota 优先；否则视频成员 config 的 quota_url/quota_admin_key
+        （admin key 缺省用成员 api_key）。密钥只在此内部使用，永不进响应。"""
+        row = db.one("SELECT value FROM settings WHERE key='video_quota'")
+        cfg = jload(row["value"], {}) if row else {}
+        if cfg.get("quota_url"):
+            return {"quota_url": cfg["quota_url"], "admin_key": cfg.get("admin_key") or "",
+                    "source": "settings"}
+        for a in db.q("SELECT name,config FROM agents WHERE adapter='openai_video' ORDER BY id"):
+            c = jload(a["config"], {})
+            url = c.get("quota_url") or c.get("base_url") or ""
+            if url:
+                return {"quota_url": url,
+                        "admin_key": c.get("quota_admin_key") or c.get("api_key") or "",
+                        "source": f"agent:{a['name']}"}
+        return {"quota_url": "", "admin_key": "", "source": ""}
+
+    def _quota_exhausted_marker() -> Optional[dict]:
+        """失败驱动标记：近 7 天视频类任务失败文本含额度上限。"""
+        rows = db.q("SELECT t.id,t.title,t.error,t.result,t.finished_at,t.updated_at,a.adapter"
+                    " FROM tasks t LEFT JOIN agents a ON a.id=t.agent_id"
+                    " WHERE t.status IN ('failed','blocked') ORDER BY t.id DESC LIMIT 50")
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        for r in rows:
+            text = f"{r.get('error') or ''} {r.get('result') or ''}"
+            if not quota_exhausted_text(text):
+                continue
+            at = parse_iso(r.get("finished_at") or r.get("updated_at"))
+            if at and at < cutoff:
+                continue
+            return {"task_id": r["id"], "title": r["title"],
+                    "at": r.get("finished_at") or r.get("updated_at"),
+                    "text": text.strip()[:200]}
+        return None
+
+    @app.get("/api/video-quota", dependencies=[Depends(require_auth)])
+    async def video_quota():
+        cfg = _video_quota_cfg()
+        marker = _quota_exhausted_marker()
+        base = {"configured": bool(cfg["quota_url"]), "source": cfg["source"],
+                "has_admin_key": bool(cfg["admin_key"]), "accounts": [],
+                "available": 0, "total": 0, "quota_exhausted": marker,
+                "note": "视频剩余条数上游不提供，此为冷却与用量状态",
+                "fetched_at": now_iso(), "error": None}
+        if not cfg["quota_url"]:
+            return base
+        url = video_quota_url(cfg["quota_url"])
+        headers = {}
+        if cfg["admin_key"]:
+            headers = {"Authorization": f"Bearer {cfg['admin_key']}",
+                       "X-API-Key": cfg["admin_key"]}
+        try:
+            async with httpx.AsyncClient(timeout=15, verify=tls_verify(url)) as client:
+                resp = await client.get(url, headers=headers)
+            if resp.status_code >= 400:
+                base["error"] = f"上游返回 HTTP {resp.status_code}（检查 quota_url 与 admin key）"
+                return base
+            accounts = normalize_video_accounts(resp.json())
+        except Exception as e:  # noqa: BLE001 - 面板报错不抛 500
+            base["error"] = f"拉取失败（{type(e).__name__}），检查 quota_url 与网络"
+            return base
+        base["accounts"] = accounts
+        base["total"] = len(accounts)
+        base["available"] = sum(1 for a in accounts if not a["cooling"])
+        return base
+
+    @app.put("/api/settings/video-quota", dependencies=[Depends(require_auth)])
+    def put_video_quota(body: VideoQuotaSettingsIn):
+        row = db.one("SELECT value FROM settings WHERE key='video_quota'")
+        cfg = jload(row["value"], {}) if row else {}
+        if "quota_url" in body.model_fields_set and body.quota_url is not None:
+            url = body.quota_url.strip()
+            if url and not _re_mod.match(r"^https?://[^\s/]+", url):
+                raise HTTPException(400, "quota_url 必须是 http(s):// 开头的地址")
+            cfg["quota_url"] = url
+        if body.admin_key:
+            cfg["admin_key"] = body.admin_key.strip()
+        db.x("INSERT INTO settings(key,value) VALUES('video_quota',?)"
+             " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(cfg),))
+        return {"configured": bool(cfg.get("quota_url")),
+                "quota_url": cfg.get("quota_url") or "",
+                "has_admin_key": bool(cfg.get("admin_key"))}
 
     # ---------- static SPA (optional) ----------
     static_dir = Path(os.environ.get("STATIC_DIR", "/app/static"))

@@ -611,3 +611,9 @@ h4.md-h { font-size: 14px; } h5.md-h, h6.md-h { font-size: 13px; }
   .exc-actions { flex-direction: row; width: 100%; }
   .exc-actions .btn { flex: 1; }
 }
+
+.vquota-alert { background: rgba(220, 60, 60, .14); border: 1px solid rgba(220, 60, 60, .55);
+  color: #ff9a9a; border-radius: 10px; padding: 10px 12px; font-size: 13px; line-height: 1.6; margin: 10px 0; }
+.vquota-form { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; }
+.vquota-form input { width: 100%; box-sizing: border-box; }
+.vquota-cfg { margin-top: 14px; font-size: 13px; color: var(--muted); }
