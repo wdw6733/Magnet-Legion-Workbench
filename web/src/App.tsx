@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
-  ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type BusinessSummary, type LedgerEntry, type MemoryItem, type NotifyFormat, type NotifySettings, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
+  ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type BusinessSummary, type LedgerEntry, type MemoryItem, type NotifyFormat, type NotifySettings, type DurableException, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
 import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot, quotaText } from './components';
 
@@ -31,6 +31,8 @@ export default function App() {
   const [reportOpen, setReportOpen] = useState(false);
   const [businessOpen, setBusinessOpen] = useState(false);
   const [notifyOpen, setNotifyOpen] = useState(false);
+  const [excOpen, setExcOpen] = useState(false);
+  const [excCount, setExcCount] = useState<number | null>(null);
   const [fold, setFold] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem('legion-fold') || '{}'); } catch { return {}; }
   });
@@ -66,11 +68,13 @@ export default function App() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [chs, ags, st, tasks, cl, sk] = await Promise.all([
+    const [chs, ags, st, tasks, cl, sk, excs] = await Promise.all([
       api.channels(), api.agents(), api.stats().catch(() => null), api.tasks().catch(() => [] as Task[]),
       api.checklist().catch(() => [] as ChecklistItem[]),
       api.skills().catch(() => [] as Skill[]),
+      api.durableExceptions().catch(() => null),
     ]);
+    setExcCount(excs ? excs.length : null);
     chs.sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.id - b.id);
     setChannels(chs);
     setAgents(ags);
@@ -305,6 +309,14 @@ export default function App() {
             </span>
           </div>
           <div className="side-section-title">
+            <button className="fold-btn" onClick={() => { setExcOpen(true); setSidebarOpen(false); }}>
+              📥 例外收件箱{(excCount ?? 0) > 0 && <span className="channel-badge exc-badge">{excCount}</span>}
+            </button>
+            <button className="link-btn" onClick={() => { setExcOpen(true); setSidebarOpen(false); }}>
+              {(excCount ?? 0) > 0 ? '去拍板' : '查看'}
+            </button>
+          </div>
+          <div className="side-section-title">
             <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
             <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
           </div>
@@ -459,6 +471,10 @@ export default function App() {
       )}
       {notifyOpen && (
         <NotifyModal notify={notify} onClose={() => setNotifyOpen(false)} />
+      )}
+      {excOpen && (
+        <ExceptionInboxModal notify={notify} onClose={() => setExcOpen(false)}
+          onChanged={() => void loadAll()} />
       )}
       {importOpen && (
         <ImportModal channels={channels} channelId={channelId} notify={notify}
@@ -1131,6 +1147,150 @@ function ScheduleModal({ channels, agents, channelId, notify, onClose, onChanged
         </div>
       </div>
       <div className="form-actions"><button className="btn" onClick={onClose}>关闭</button></div>
+    </Modal>
+  );
+}
+
+/* ---------------- 例外收件箱 ---------------- */
+
+const EXC_KIND_LABEL: Record<string, string> = {
+  redline: '🚨 红线动作', blocked: '🧱 真阻塞',
+  quota: '⛽ 额度取舍', verify_failed: '🔁 验收反复失败',
+};
+
+function excOptions(e: DurableException): string[] {
+  if (Array.isArray(e.options)) return e.options.map(String);
+  if (typeof e.options === 'string' && e.options) {
+    try {
+      const v = JSON.parse(e.options) as unknown;
+      return Array.isArray(v) ? v.map(String) : [];
+    } catch { return []; }
+  }
+  return [];
+}
+
+const fmtEpoch = (sec?: number | null) =>
+  sec ? fmtTime(new Date(sec * 1000).toISOString()) : '';
+
+function ExceptionInboxModal({ notify, onClose, onChanged }: {
+  notify: (m: string, e?: boolean) => void; onClose: () => void; onChanged: () => void;
+}) {
+  const [items, setItems] = useState<DurableException[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [busy, setBusy] = useState<number | 'batch' | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError('');
+    try {
+      const list = await api.durableExceptions();
+      setItems(list);
+      setSelected((prev) => new Set([...prev].filter((id) => list.some((x) => x.id === id))));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '加载例外收件箱失败');
+    } finally { setLoading(false); }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  async function decide(ids: number[], decision: 'approved' | 'rejected') {
+    if (!ids.length || busy != null) return;
+    setBusy(ids.length === 1 ? ids[0] : 'batch');
+    const results = await Promise.allSettled(ids.map((id) => api.decideException(id, decision)));
+    const okIds = ids.filter((_, i) => results[i].status === 'fulfilled');
+    const failCount = ids.length - okIds.length;
+    setBusy(null);
+    if (okIds.length) {
+      setItems((prev) => prev.filter((x) => !okIds.includes(x.id)));
+      setSelected((prev) => new Set([...prev].filter((id) => !okIds.includes(id))));
+      notify(decision === 'approved'
+        ? `已批准 ${okIds.length} 条，任务原地续跑`
+        : `已拒绝 ${okIds.length} 条，任务停在 blocked`);
+      onChanged();
+    }
+    if (failCount) {
+      const first = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+      notify(`${failCount} 条拍板失败：${first.reason instanceof Error ? first.reason.message : '未知错误'}`, true);
+      void load();
+    }
+  }
+
+  const toggle = (id: number) => setSelected((prev) => {
+    const n = new Set(prev);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    return n;
+  });
+  const allSelected = items.length > 0 && selected.size === items.length;
+
+  return (
+    <Modal title={`📥 例外收件箱${items.length ? `（${items.length} 条待拍板）` : ''}`} onClose={onClose} wide>
+      <p className="modal-hint">只有红线动作、真阻塞、额度取舍、验收反复失败会进这里。批准 = 任务原地续跑；拒绝 = 停在 blocked 不执行；超时未拍 = 不动。</p>
+      {loading && <div className="empty-hint">加载中…</div>}
+      {!loading && error && (
+        <div className="exc-error">
+          <span>⚠️ {error}</span>
+          <button className="btn btn-sm" onClick={() => void load()}>重试</button>
+        </div>
+      )}
+      {!loading && !error && items.length === 0 && (
+        <div className="empty-hint">🎉 没有待拍板的例外，任务都在自己跑。</div>
+      )}
+      {!loading && !error && items.length > 0 && (
+        <>
+          <div className="exc-batch-bar">
+            <label className="exc-check">
+              <input type="checkbox" checked={allSelected}
+                onChange={() => setSelected(allSelected ? new Set() : new Set(items.map((x) => x.id)))} />
+              全选
+            </label>
+            <span className="exc-batch-count">已选 {selected.size} 条</span>
+            <span className="exc-batch-spacer" />
+            <button className="btn btn-sm btn-primary" disabled={!selected.size || busy != null}
+              onClick={() => void decide([...selected], 'approved')}>
+              {busy === 'batch' ? '拍板中…' : `✅ 批量批准${selected.size ? `（${selected.size}）` : ''}`}
+            </button>
+            <button className="btn btn-sm btn-danger" disabled={!selected.size || busy != null}
+              onClick={() => void decide([...selected], 'rejected')}>
+              {`🚫 批量拒绝${selected.size ? `（${selected.size}）` : ''}`}
+            </button>
+          </div>
+          <div className="exc-list">
+            {items.map((e) => (
+              <div key={e.id} className="exc-row">
+                <label className="exc-check">
+                  <input type="checkbox" checked={selected.has(e.id)} onChange={() => toggle(e.id)} />
+                </label>
+                <div className="exc-main">
+                  <div className="exc-title">
+                    <span className={`tag-chip exc-kind-${e.kind}`}>{EXC_KIND_LABEL[e.kind] || e.kind}</span>
+                    <span>{e.task_title || `任务 #${e.task_id}`}</span>
+                    <span className="exc-meta">#{e.task_id}</span>
+                  </div>
+                  <div className="exc-summary">{e.summary || '（无说明）'}</div>
+                  <div className="exc-meta">
+                    {fmtEpoch(e.created_at) && <>抛出于 {fmtEpoch(e.created_at)}</>}
+                    {fmtEpoch(e.expires_at) && <> · 截止 {fmtEpoch(e.expires_at)}（超时不动）</>}
+                    {excOptions(e).length > 0 && <> · 选项：{excOptions(e).join(' / ')}</>}
+                  </div>
+                </div>
+                <div className="exc-actions">
+                  <button className="btn btn-sm btn-primary" disabled={busy != null}
+                    onClick={() => void decide([e.id], 'approved')}>
+                    {busy === e.id ? '…' : '✅ 批准'}
+                  </button>
+                  <button className="btn btn-sm btn-danger" disabled={busy != null}
+                    onClick={() => void decide([e.id], 'rejected')}>🚫 拒绝</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      <div className="form-actions">
+        <button className="btn" onClick={() => void load()} disabled={loading}>🔄 刷新</button>
+        <button className="btn" onClick={onClose}>关闭</button>
+      </div>
     </Modal>
   );
 }
