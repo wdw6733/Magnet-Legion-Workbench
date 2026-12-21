@@ -572,3 +572,38 @@ h4.md-h { font-size: 14px; } h5.md-h, h6.md-h { font-size: 13px; }
 .md-table th, .md-table td { border: 1px solid var(--border); padding: 6px 9px; text-align: left; vertical-align: top; }
 .md-table th { background: rgba(148,163,184,.12); color: #e6eefc; white-space: nowrap; }
 .md-table tbody tr:nth-child(even) { background: rgba(148,163,184,.05); }
+
+/* ---------- 例外收件箱 ---------- */
+.exc-badge { display: inline-flex; margin-left: 6px; vertical-align: 2px; }
+.exc-error {
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+  border: 1px solid rgba(248, 113, 113, 0.5); border-radius: 10px;
+  background: rgba(248, 113, 113, 0.08); color: var(--red); font-size: 13px;
+}
+.exc-batch-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 0 10px; border-bottom: 1px solid var(--border); margin-bottom: 8px;
+}
+.exc-batch-count { color: var(--muted); font-size: 12.5px; }
+.exc-batch-spacer { flex: 1; }
+.exc-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; }
+.exc-check input { accent-color: var(--accent); width: 16px; height: 16px; cursor: pointer; }
+.exc-list { display: flex; flex-direction: column; gap: 8px; max-height: 52vh; overflow-y: auto; }
+.exc-row {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+}
+.exc-main { flex: 1; min-width: 0; }
+.exc-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; }
+.exc-summary { margin-top: 4px; line-height: 1.55; word-break: break-word; }
+.exc-meta { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.exc-actions { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+.exc-kind-redline { background: rgba(248, 113, 113, 0.14); color: var(--red); border-color: rgba(248, 113, 113, 0.45); }
+.exc-kind-blocked { background: rgba(251, 191, 36, 0.12); color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+.exc-kind-quota { background: rgba(167, 139, 250, 0.14); color: var(--accent-2); border-color: rgba(167, 139, 250, 0.45); }
+.exc-kind-verify_failed { background: rgba(34, 211, 238, 0.1); color: #7dd3fc; border-color: rgba(34, 211, 238, 0.35); }
+@media (max-width: 640px) {
+  .exc-row { flex-wrap: wrap; }
+  .exc-actions { flex-direction: row; width: 100%; }
+  .exc-actions .btn { flex: 1; }
+}
