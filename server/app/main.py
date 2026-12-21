@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
+from .durable import DurableStore
 
 logger = logging.getLogger(__name__)
 
@@ -1132,6 +1133,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                        allow_headers=["*"])
     app.state.db = db
+    durable = DurableStore(data_dir)
+    app.state.durable = durable
     app.state.subscribers: set[asyncio.Queue] = set()
 
     # ---------- helpers ----------
@@ -2528,6 +2531,72 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(403, "task is not assigned to this agent")
         db.x("UPDATE agents SET health='online', last_heartbeat=? WHERE id=?", (now_iso(), agent["id"]))
         return task
+
+    # ---------- durable foundation: log-as-truth + exception inbox ----------
+    @app.post("/api/durable/tasks", dependencies=[Depends(require_auth)])
+    def durable_create(body: dict):
+        task, created = durable.create_task(
+            title=body.get("title", ""), goal=body.get("goal", ""),
+            channel=body.get("channel", ""), risk_tier=int(body.get("risk_tier", 0)),
+            acceptance=body.get("acceptance"), budget=body.get("budget"),
+            idempotency_key=body.get("idempotency_key"),
+            created_by=body.get("created_by", "owner"))
+        return {"task": task, "created": created}
+
+    @app.get("/api/durable/tasks", dependencies=[Depends(require_auth)])
+    def durable_list(state: str = ""):
+        return durable.list_tasks(state or None)
+
+    @app.get("/api/durable/tasks/{tid}", dependencies=[Depends(require_auth)])
+    def durable_get(tid: int):
+        task = durable.get_task(tid)
+        if not task:
+            raise HTTPException(404, "not found")
+        return {"task": task, "events": durable.events(tid),
+                "replay_state": durable.replay_state(tid)}
+
+    @app.post("/api/durable/tasks/{tid}/lease", dependencies=[Depends(require_auth)])
+    def durable_lease(tid: int, body: dict):
+        lease, err = durable.lease(tid, body.get("worker_id", ""),
+                                   int(body.get("ttl_seconds", 1800)))
+        if err:
+            raise HTTPException(409, err)
+        return {"lease": lease}
+
+    @app.post("/api/durable/tasks/{tid}/heartbeat", dependencies=[Depends(require_auth)])
+    def durable_heartbeat(tid: int, body: dict):
+        ok, err = durable.heartbeat(tid, body.get("worker_id", ""),
+                                    body.get("checkpoint"))
+        if not ok:
+            raise HTTPException(409, err)
+        return {"ok": True}
+
+    @app.post("/api/durable/tasks/{tid}/artifact", dependencies=[Depends(require_auth)])
+    def durable_artifact(tid: int, body: dict):
+        return durable.submit_artifact(tid, body.get("worker_id", ""),
+                                       body.get("artifact", {}),
+                                       body.get("step_key"))
+
+    @app.post("/api/durable/tasks/{tid}/verify", dependencies=[Depends(require_auth)])
+    def durable_verify(tid: int, body: dict):
+        return {"task": durable.verify(tid, body.get("verifier", "judge"),
+                                       bool(body.get("passed")),
+                                       body.get("detail", ""))}
+
+    @app.post("/api/durable/reclaim", dependencies=[Depends(require_auth)])
+    def durable_reclaim():
+        return {"reclaimed": durable.reclaim_expired()}
+
+    @app.get("/api/durable/exceptions", dependencies=[Depends(require_auth)])
+    def durable_exceptions(state: str = "pending"):
+        return durable.list_exceptions(state)
+
+    @app.post("/api/durable/exceptions/{eid}/decide", dependencies=[Depends(require_auth)])
+    def durable_decide(eid: int, body: dict):
+        exc, err = durable.decide_exception(eid, body.get("decision", ""))
+        if err:
+            raise HTTPException(409, err)
+        return {"exception": exc}
 
     @app.post("/api/agent/tasks/{tid}/heartbeat")
     def cb_heartbeat(tid: int, body: HeartbeatIn, agent: dict = Depends(require_agent)):
