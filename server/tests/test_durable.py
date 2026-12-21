@@ -73,3 +73,60 @@ def test_api_roundtrip(tmp_path):
         detail = c.get(f"/api/durable/tasks/{tid}", headers=h).json()
         assert detail["replay_state"] == "leased"
         assert c.get("/api/durable/exceptions", headers=h).json() == []
+
+
+def test_api_exception_inbox_flow(tmp_path):
+    with TestClient(create_app(str(tmp_path))) as c:
+        assert c.post("/api/auth/setup", json={"password": "leader-pass"}).status_code == 200
+        token = c.post("/api/auth/login", json={"password": "leader-pass"}).json()["token"]
+        h = {"Authorization": f"Bearer {token}"}
+        tid = c.post("/api/durable/tasks", headers=h,
+                     json={"title": "需拍板的任务"}).json()["task"]["id"]
+        assert c.post(f"/api/durable/tasks/{tid}/lease", headers=h,
+                      json={"worker_id": "w1"}).status_code == 200
+        assert c.post(f"/api/durable/tasks/{tid}/heartbeat", headers=h,
+                      json={"worker_id": "w1", "checkpoint": {"step": 1}}).status_code == 200
+        # 抛例外 -> 任务进 waiting_human，收件箱可见且带任务标题
+        r = c.post(f"/api/durable/tasks/{tid}/exception", headers=h,
+                   json={"kind": "blocked", "summary": "缺素材，需要定夺",
+                         "options": ["继续", "放弃"]})
+        assert r.status_code == 200
+        eid = r.json()["exception"]["id"]
+        assert c.get(f"/api/durable/tasks/{tid}", headers=h).json()["task"]["state"] == "waiting_human"
+        inbox = c.get("/api/durable/exceptions", headers=h).json()
+        assert len(inbox) == 1 and inbox[0]["task_title"] == "需拍板的任务"
+        assert inbox[0]["kind"] == "blocked"
+        # 非法 kind / decision 直接 400，不动状态
+        assert c.post(f"/api/durable/tasks/{tid}/exception", headers=h,
+                      json={"kind": "nope", "summary": "x"}).status_code == 400
+        assert c.post(f"/api/durable/exceptions/{eid}/decide", headers=h,
+                      json={"decision": "maybe"}).status_code == 400
+        assert len(c.get("/api/durable/exceptions", headers=h).json()) == 1
+        # 批准 -> 原地续跑（回 running），收件箱清空
+        assert c.post(f"/api/durable/exceptions/{eid}/decide", headers=h,
+                      json={"decision": "approved"}).status_code == 200
+        detail = c.get(f"/api/durable/tasks/{tid}", headers=h).json()
+        assert detail["task"]["state"] == "running"
+        assert detail["replay_state"] == "running"
+        assert c.get("/api/durable/exceptions", headers=h).json() == []
+        # 重复拍同一条 -> 409
+        assert c.post(f"/api/durable/exceptions/{eid}/decide", headers=h,
+                      json={"decision": "approved"}).status_code == 409
+
+
+def test_api_exception_reject_blocks(tmp_path):
+    with TestClient(create_app(str(tmp_path))) as c:
+        assert c.post("/api/auth/setup", json={"password": "leader-pass"}).status_code == 200
+        token = c.post("/api/auth/login", json={"password": "leader-pass"}).json()["token"]
+        h = {"Authorization": f"Bearer {token}"}
+        tid = c.post("/api/durable/tasks", headers=h,
+                     json={"title": "会被拒的任务"}).json()["task"]["id"]
+        eid = c.post(f"/api/durable/tasks/{tid}/exception", headers=h,
+                     json={"kind": "redline", "summary": "红线动作"}).json()["exception"]["id"]
+        assert c.post(f"/api/durable/exceptions/{eid}/decide", headers=h,
+                      json={"decision": "rejected"}).status_code == 200
+        assert c.get(f"/api/durable/tasks/{tid}", headers=h).json()["task"]["state"] == "blocked"
+        # 不存在的任务抛例外 -> 404；无鉴权 -> 401
+        assert c.post("/api/durable/tasks/9999/exception", headers=h,
+                      json={"kind": "blocked", "summary": "x"}).status_code == 404
+        assert c.get("/api/durable/exceptions").status_code == 401
