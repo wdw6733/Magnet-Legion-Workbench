@@ -195,6 +195,24 @@ export interface BusinessSummary {
 }
 
 export type NotifyFormat = 'feishu' | 'wecom' | 'generic';
+// 例外收件箱（durable 任务抛出的待拍板项；created_at/expires_at 为 epoch 秒）
+export type DurableExceptionKind = 'redline' | 'blocked' | 'quota' | 'verify_failed';
+export interface DurableException {
+  id: number;
+  task_id: number;
+  task_title?: string | null;
+  task_state?: string | null;
+  kind: DurableExceptionKind | string;
+  summary?: string;
+  options?: string | string[]; // 后端存 JSON 字符串，界面侧解析
+  state: 'pending' | 'approved' | 'rejected' | 'expired' | string;
+  prev_state?: string;
+  created_at?: number | null;
+  expires_at?: number | null;
+  decided_at?: number | null;
+  decided_by?: string;
+}
+
 export interface NotifySettings {
   configured: boolean; webhook_url_masked: string;
   format: NotifyFormat;
@@ -409,6 +427,12 @@ export const api = {
   saveNotifySettings: (body: { webhook_url?: string; format?: NotifyFormat;
     events?: NotifySettings['events'] }) => put<NotifySettings>('/settings/notify', body),
   testNotify: () => post<{ ok: boolean; status: number; format: NotifyFormat }>('/settings/notify/test'),
+
+  // 例外收件箱：待拍板列表 + 批准/拒绝（批准后任务原地续跑，拒绝进 blocked）
+  durableExceptions: (state = 'pending') =>
+    request<DurableException[]>(`/durable/exceptions?state=${encodeURIComponent(state)}`),
+  decideException: (id: number, decision: 'approved' | 'rejected') =>
+    post<{ exception: DurableException }>(`/durable/exceptions/${id}/decide`, { decision }),
 
   // 每日战报
   dailyReport: (date?: string) =>
