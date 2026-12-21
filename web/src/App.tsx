@@ -513,6 +513,7 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
   onOpenCheck: (id: number) => void; onOpenTask: (id: number) => void;
 }) {
   const [draft, setDraft] = useState('');
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const checks = checklist.filter((c) => c.channel_id === channelId || c.channel_id == null);
   const mine = tasks.filter((t) => t.channel_id === channelId)
     .filter((t) => !statusFilter || (statusFilter === 'running'
@@ -532,11 +533,17 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
           col.key === 'todo' ? c.status === 'todo' : col.key === 'doing' ? c.status === 'doing'
           : col.key === 'done' ? c.status === 'done' : false);
         const colTasks = mine.filter((t) => taskCol(t) === col.key).slice(0, col.key === 'done' ? 20 : 50);
+        const total = colChecks.length + colTasks.length;
+        const open = !!expanded[col.key];
+        const LIMIT = 8;
+        const shownTasks = open ? colTasks : colTasks.slice(0, LIMIT);
+        const shownChecks = open ? colChecks : colChecks.slice(0, Math.max(0, LIMIT - shownTasks.length));
+        const hidden = total - shownTasks.length - shownChecks.length;
         return (
           <div key={col.key} className={`kanban-col kanban-${col.key}`}>
-            <div className="kanban-col-head">{col.label}<span>{colChecks.length + colTasks.length}</span></div>
+            <div className="kanban-col-head">{col.label}<span>{total}</span></div>
             <div className="kanban-col-body">
-              {colTasks.map((t) => (
+              {shownTasks.map((t) => (
                 <button key={`t${t.id}`} className={`kcard ${['blocked', 'failed'].includes(t.status) ? 'kcard-bad' : ''}`}
                   onClick={() => onOpenTask(t.id)}>
                   <span className="kcard-title">#{t.id} {t.title}</span>
@@ -548,7 +555,7 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
                   </span>
                 </button>
               ))}
-              {colChecks.map((c) => (
+              {shownChecks.map((c) => (
                 <button key={`c${c.id}`} className="kcard kcard-check" onClick={() => onOpenCheck(c.id)}>
                   <span className="kcard-title">📌 {c.title}</span>
                   <span className="kcard-meta">
@@ -561,7 +568,12 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
                   </span>
                 </button>
               ))}
-              {colChecks.length + colTasks.length === 0 && <div className="kanban-empty">空</div>}
+              {total === 0 && <div className="kanban-empty">空</div>}
+              {(hidden > 0 || open) && total > LIMIT && (
+                <button className="kanban-more" onClick={() => setExpanded((s) => ({ ...s, [col.key]: !open }))}>
+                  {open ? '收起' : `展开更多（还有 ${hidden} 张）`}
+                </button>
+              )}
               {col.key === 'todo' && (
                 <div className="check-add">
                   <input value={draft} placeholder="加一条待办…" onChange={(e) => setDraft(e.target.value)}

@@ -249,7 +249,10 @@ class DurableStore:
 
     def list_exceptions(self, state="pending"):
         return self._q(
-            "SELECT * FROM durable_exceptions WHERE state=? ORDER BY id", (state,))
+            "SELECT e.*, t.title AS task_title, t.state AS task_state"
+            " FROM durable_exceptions e"
+            " LEFT JOIN durable_tasks t ON t.id=e.task_id"
+            " WHERE e.state=? ORDER BY e.id", (state,))
 
     def decide_exception(self, eid, decision, decided_by="owner"):
         """decision: approved|rejected. Expired -> no-op (fail closed)."""
