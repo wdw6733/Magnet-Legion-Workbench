@@ -658,6 +658,18 @@ def normalize_video_accounts(raw: Any, now: Optional[datetime] = None) -> list[d
                         "usage_pct", "percent", "weekly_used_pct")
         if weekly is None:
             weekly = _first(it, "weekly_pct", "week_used_pct", "quota_pct")
+        # 近7天成功数：video_timestamps（epoch 秒或 ISO）落在滚动 7 天窗口内计数；
+        # 最旧一条 +7 天 = 预计腾出一个名额的时刻（推算参考，窗口外直生不计入）
+        stamps = []
+        for v in (it.get("video_timestamps") or []):
+            dt = None
+            if isinstance(v, (int, float)) and v > 0:
+                dt = datetime.fromtimestamp(v / 1000 if v > 1e12 else v, timezone.utc)
+            elif isinstance(v, str):
+                dt = parse_iso(v)
+            if dt:
+                stamps.append(dt.astimezone(timezone.utc))
+        window = sorted(d for d in stamps if d >= now - timedelta(days=7))
         out.append({
             "id": _first(it, "id", "account_id"),
             "label": str(_first(it, "label", "name", "account", "email_masked") or _first(it, "id") or "账号"),
@@ -673,6 +685,9 @@ def normalize_video_accounts(raw: Any, now: Optional[datetime] = None) -> list[d
             "weekly_reset": _first(quota, "weekly_reset", "reset_at", "reset_date", "resets_at")
                 or _first(it, "weekly_reset", "quota_reset"),
             "extra_quota": _first(quota, "extra", "extra_quota", "bonus"),
+            "video_7d_count": len(window),
+            "video_7d_oldest": window[0].isoformat() if window else None,
+            "video_est_recovery": (window[0] + timedelta(days=7)).isoformat() if window else None,
         })
     return out
 

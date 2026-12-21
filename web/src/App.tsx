@@ -1058,7 +1058,7 @@ function VideoQuotaModal({ notify, onClose }: {
   };
   return (
     <Modal title="🎬 视频额度" onClose={onClose} wide>
-      <p className="modal-hint">视频剩余条数上游不提供，此为冷却与用量状态，不代表还能生成几条。面板打开时每分钟自动刷新。</p>
+      <p className="modal-hint">视频剩余条数上游不提供，此为冷却与用量状态，不代表还能生成几条。近7天成功数按账号池记录推算，工人窗口直生不计入，预计恢复为推算参考。面板打开时每分钟自动刷新。</p>
       {data?.quota_exhausted && (
         <div className="vquota-alert">🔴 近 7 天有任务明确回额度上限（任务 #{data.quota_exhausted.task_id}
           {data.quota_exhausted.at ? ` · ${fmtTime(data.quota_exhausted.at)}` : ''}）：{data.quota_exhausted.text}</div>
@@ -1079,7 +1079,7 @@ function VideoQuotaModal({ notify, onClose }: {
           {data.error && <div className="vquota-alert">{data.error}</div>}
           <div className="opc-table-wrap">
             <table className="opc-table">
-              <thead><tr><th>账号</th><th>状态</th><th>冷却恢复</th><th>24h生成</th><th>周用量</th><th>重置</th></tr></thead>
+              <thead><tr><th>账号</th><th>状态</th><th>冷却恢复</th><th>24h生成</th><th>近7天成功</th><th>预计恢复</th><th>周用量</th><th>重置</th></tr></thead>
               <tbody>
                 {data.accounts.map((a, i) => (
                   <tr key={String(a.id ?? i)} className={a.cooling ? 'opc-row-off' : ''}>
@@ -1087,11 +1087,13 @@ function VideoQuotaModal({ notify, onClose }: {
                     <td>{a.cooling ? `🧊 冷却中${a.cooldown_reason ? `（${a.cooldown_reason}）` : ''}` : '✅ 可用'}{a.health ? ` · ${a.health}` : ''}</td>
                     <td>{a.cooling && a.cooldown_until ? fmtTime(a.cooldown_until) : '—'}</td>
                     <td>{a.video_24h_count ?? '—'}</td>
+                    <td>{a.video_7d_count ?? 0}</td>
+                    <td>{a.video_est_recovery ? fmtTime(a.video_est_recovery) : '—'}</td>
                     <td>{a.weekly_pct == null ? '—' : `${a.weekly_pct}%`}</td>
                     <td>{a.weekly_reset ?? '—'}</td>
                   </tr>
                 ))}
-                {data.accounts.length === 0 && <tr><td colSpan={6}>暂无账号数据</td></tr>}
+                {data.accounts.length === 0 && <tr><td colSpan={8}>暂无账号数据</td></tr>}
               </tbody>
             </table>
           </div>

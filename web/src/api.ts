@@ -200,6 +200,7 @@ export interface VideoQuotaAccount {
   cooldown_reason?: string | null; video_24h_count?: number | null;
   video_next_slot_at?: string | null; weekly_pct?: number | null;
   weekly_reset?: string | null; extra_quota?: number | string | null;
+  video_7d_count?: number; video_7d_oldest?: string | null; video_est_recovery?: string | null;
 }
 export interface VideoQuota {
   configured: boolean; source: string; has_admin_key: boolean;
