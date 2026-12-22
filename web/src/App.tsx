@@ -554,8 +554,8 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
                         {t.waiting_overdue ? '⏰ ' : ''}已等 {fmtWait(t.waiting_seconds)}
                       </span>
                     )}
-                    {t.priority != null && t.priority !== '' && <span>优先级 {String(t.priority)}</span>}
-                    <span>{fmtTime(t.updated_at || t.created_at)}</span>
+                    {t.waiting_seconds == null && t.priority != null && t.priority !== '' && <span>优先级 {String(t.priority)}</span>}
+                    {t.waiting_seconds == null && <span>{fmtTime(t.updated_at || t.created_at)}</span>}
                   </span>
                 </button>
               ))}
