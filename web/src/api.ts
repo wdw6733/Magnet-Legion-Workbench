@@ -11,6 +11,7 @@ export type Adapter =
   | 'launcher_bridge'
   | 'webhook_service'
   | 'container_agent'
+  | 'muse_network'
   | 'mock';
 
 export interface Channel {
@@ -43,6 +44,7 @@ export type TaskStatus =
   | 'pending_approval'
   | 'queued'
   | 'claimed'
+  | 'awaiting_pmo'
   | 'running'
   | 'review'
   | 'done'

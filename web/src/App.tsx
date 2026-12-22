@@ -7,7 +7,7 @@ import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fm
 
 type AuthState = 'checking' | 'setup' | 'login' | 'ready' | 'unreachable';
 
-const ACTIVE_STATUSES = ['pending_approval', 'queued', 'claimed', 'running', 'review', 'blocked'];
+const ACTIVE_STATUSES = ['pending_approval', 'queued', 'claimed', 'awaiting_pmo', 'running', 'review', 'blocked'];
 
 export default function App() {
   const [auth, setAuth] = useState<AuthState>('checking');
@@ -505,12 +505,12 @@ const COLS: { key: KanbanCol; label: string }[] = [
 ];
 function taskCol(t: Task): KanbanCol {
   if (['queued', 'pending_approval', 'blocked', 'failed'].includes(t.status)) return 'todo';
-  if (['claimed', 'running'].includes(t.status)) return 'doing';
+  if (['claimed', 'awaiting_pmo', 'running'].includes(t.status)) return 'doing';
   if (t.status === 'review') return 'review';
   return 'done';
 }
 const TASK_BADGE: Record<string, string> = {
-  pending_approval: '⏳ 待审批', queued: '🕐 排队', claimed: '已认领', running: '执行中',
+  pending_approval: '⏳ 待审批', queued: '🕐 排队', claimed: '已认领', awaiting_pmo: '⏳ 待PMO互联转发', running: '执行中',
   review: '待验收', done: '已完成', blocked: '⚠ 阻塞', failed: '⚠ 失败', cancelled: '已取消',
 };
 
@@ -525,7 +525,7 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
   const checks = checklist.filter((c) => c.channel_id === channelId || c.channel_id == null);
   const mine = tasks.filter((t) => t.channel_id === channelId)
     .filter((t) => !statusFilter || (statusFilter === 'running'
-      ? ['claimed', 'running'].includes(t.status) : t.status === statusFilter))
+      ? ['claimed', 'awaiting_pmo', 'running'].includes(t.status) : t.status === statusFilter))
     .sort((a, b) => b.id - a.id);
   const defaultName = channel?.default_agent_id
     ? agents.find((a) => a.id === channel.default_agent_id)?.name : null;

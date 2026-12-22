@@ -33,7 +33,7 @@ from .durable import DurableStore
 
 logger = logging.getLogger(__name__)
 
-ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "code_render", "muse_relay", "launcher_bridge", "webhook_service", "container_agent", "mock"}
+ADAPTERS = {"openai_compatible", "openai_video", "openai_image", "code_render", "muse_relay", "launcher_bridge", "webhook_service", "container_agent", "muse_network", "mock"}
 # 红线关键词：命中进 pending_approval（对外发布/付款/删数据/明文凭据/危险命令）
 REDLINE_KEYWORDS = [
     "发布", "付款", "支付", "下单", "转账", "删除数据", "删数据", "清空数据库",
@@ -327,6 +327,8 @@ def pub_config(config: dict) -> dict:
     out = {}
     for k, v in (config or {}).items():
         lk = k.lower()
+        if lk == "connection_id":
+            continue  # 互联连接 ID 只存 DB，不回显
         if lk == "secret_ref" and isinstance(v, str) and (v.startswith("sk-") or len(v) > 40):
             continue
         if lk != "secret_ref" and (lk == "key" or lk.endswith("_key") or
@@ -337,7 +339,7 @@ def pub_config(config: dict) -> dict:
 
 
 def pub_agent(db: DB, r: dict) -> dict:
-    running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running')",
+    running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running','awaiting_pmo')",
                      (r["id"],))["c"]
     return {"id": r["id"], "name": r["name"], "adapter": r["adapter"], "role": r["role"],
             "tags": jload(r["tags"], []), "enabled": bool(r["enabled"]), "health": r["health"],
@@ -579,7 +581,7 @@ def compute_agent_stats(agents: list[dict], tasks: list[dict], quota_data: Any =
             if week_start <= d <= today:
                 week_done += 1
         denom = len(done) + failed + blocked
-        in_hand = sum(1 for t in mine if t.get("status") in ("claimed", "running"))
+        in_hand = sum(1 for t in mine if t.get("status") in ("claimed", "awaiting_pmo", "running"))
         # 额度匹配：成员名 / config.worker，与额度键相等或互相包含
         cands = [str(a.get("name") or ""), str(cfg.get("worker") or "")]
         quota, quota_key = None, None
@@ -856,7 +858,7 @@ def compute_business_summary(channels: list[dict], tasks: list[dict],
         target[kind] = _money(target[kind] + amt)
         total[kind] = _money(total[kind] + amt)
     status_bucket = {"queued": "todo", "pending_approval": "todo",
-                     "claimed": "doing", "running": "doing", "review": "doing",
+                     "claimed": "doing", "awaiting_pmo": "doing", "running": "doing", "review": "doing",
                      "done": "done", "blocked": "blocked"}
     for t in tasks:
         row = rows.get(t.get("channel_id"))
@@ -949,7 +951,7 @@ def pub_schedule(r: dict, channel_name: Optional[str] = None,
             "created_at": r.get("created_at"), "updated_at": r.get("updated_at")}
 
 
-ACTIVE_TASK_STATUSES = ("queued", "pending_approval", "claimed", "running", "review")
+ACTIVE_TASK_STATUSES = ("queued", "pending_approval", "claimed", "awaiting_pmo", "running", "review")
 
 def pub_checklist(db: DB, r: dict) -> dict:
     """清单项 + 关联最近任务（号/状态/标题），供看板卡片显示。"""
@@ -1256,6 +1258,17 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     def add_event(task_id: int, kind: str, detail: str = "") -> None:
         db.x("INSERT INTO task_events(task_id,kind,detail,created_at) VALUES(?,?,?,?)",
              (task_id, kind, detail[:2000], now_iso()))
+        # 互联任务事件镜像进 durable 日志（日志即真相），失败不阻塞主流程
+        try:
+            row = db.one("SELECT t.title, t.channel_id, a.adapter, a.name agent_name"
+                         " FROM tasks t LEFT JOIN agents a ON a.id=t.agent_id WHERE t.id=?",
+                         (task_id,))
+            if row and row["adapter"] == "muse_network":
+                durable.mirror_event(task_id, kind, row["agent_name"] or "",
+                                     {"detail": detail[:500], "title": row["title"],
+                                      "channel_id": row["channel_id"]})
+        except Exception:
+            pass
 
 
     # ---------- 对外通知（webhook） ----------
@@ -1380,7 +1393,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         """能力硬匹配：有要求标签时必须至少命中一个；再按覆盖率/权重/健康/成功率/负载打分。"""
         if not agent["enabled"] or agent["health"] in ("offline", "unhealthy"):
             return None
-        running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running')",
+        # 互联成员靠 PMO 网关转发，不参与自动认领（@指定/频道默认不受限）
+        if agent["adapter"] == "muse_network":
+            return None
+        running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','awaiting_pmo','running')",
                          (agent["id"],))["c"]
         if running >= max(1, agent["concurrency"]):
             return None
@@ -1540,6 +1556,15 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             return
         config = jload(agent["config"], {})
         adapter = agent["adapter"]
+        if adapter == "muse_network":
+            # 互联运输层：容器调不了互联接口，挂起等 PMO 网关转发，回写走回调 token
+            worker = config.get("worker_name") or agent["name"]
+            set_task(task_id, status="awaiting_pmo", last_heartbeat=now_iso(), error=None)
+            add_event(task_id, "awaiting_pmo",
+                      f"待 PMO 经 Muse 互联转发给 {worker}（任务号 #{task_id}）")
+            add_message(task["channel_id"], "system", None, "系统",
+                        f"任务「{task['title']}」已指派 {agent['name']}，待 PMO 经互联转发。")
+            return
         set_task(task_id, status="running", last_heartbeat=now_iso())
         add_event(task_id, "started", f"{agent['name']} 开始执行（{adapter}）")
         try:
@@ -2112,7 +2137,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(400, "至少保留一个频道")
         active = db.one(
             "SELECT COUNT(*) n FROM tasks WHERE channel_id=? AND status IN "
-            "('pending_approval','queued','claimed','running','review','blocked')", (cid,))["n"]
+            "('pending_approval','queued','claimed','awaiting_pmo','running','review','blocked')", (cid,))["n"]
         if active:
             raise HTTPException(400, f"该频道还有 {active} 个未结束任务，先处理完再删")
         db.x("DELETE FROM messages WHERE channel_id=?", (cid,))
@@ -2229,6 +2254,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         ok, detail = False, ""
         if adapter == "mock":
             ok, detail = True, "mock 适配器正常"
+        elif adapter == "muse_network":
+            ok = bool(config.get("connection_id"))
+            detail = "互联已配置，待 PMO 网关转发" if ok else "配置缺失：connection_id 未配置"
         else:
             url_key = {"openai_compatible": "base_url", "openai_video": "base_url",
                        "openai_image": "base_url", "code_render": "base_url",
@@ -2287,7 +2315,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if not db.one("SELECT id FROM channels WHERE id=?", (cid,)):
             raise HTTPException(404, "频道不存在")
         running = [r["id"] for r in db.q(
-            "SELECT id FROM tasks WHERE channel_id=? AND status IN ('claimed','running')", (cid,))]
+            "SELECT id FROM tasks WHERE channel_id=? AND status IN ('claimed','awaiting_pmo','running')", (cid,))]
         if running:
             ph = ",".join("?" * len(running))
             db.x(f"DELETE FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE channel_id=? AND id NOT IN ({ph}))", (cid, *running))
@@ -2359,7 +2387,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             # 旧任务没带 checklist_id 时按同频道同标题兜底比对。
             dup = db.one(
                 "SELECT id,status FROM tasks WHERE title=? AND status IN"
-                " ('pending_approval','queued','claimed','running','review')"
+                " ('pending_approval','queued','claimed','awaiting_pmo','running','review')"
                 " AND (checklist_id=? OR (checklist_id IS NULL AND channel_id=?))"
                 " ORDER BY id DESC LIMIT 1",
                 (body.title.strip(), body.checklist_id, body.channel_id))
@@ -2590,7 +2618,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.delete("/api/tasks/{tid}", dependencies=[Depends(require_auth)])
     def delete_task(tid: int):
         task = get_task(tid)
-        if task["status"] in ("claimed", "running"):
+        if task["status"] in ("claimed", "awaiting_pmo", "running"):
             raise HTTPException(409, "任务执行中，先取消再删除")
         ids = [tid] + [r["id"] for r in db.q("SELECT id FROM tasks WHERE parent_id=?", (tid,))]
         for i in ids:
@@ -2792,7 +2820,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.get("/api/health")
     def health():
         online = db.one("SELECT COUNT(*) c FROM agents WHERE enabled=1 AND health='online'")["c"]
-        running = db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"]
+        running = db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running','awaiting_pmo')")["c"]
         return {"ok": True, "version": __version__, "agents_online": online, "tasks_running": running}
 
     # ---------- 技能库 ----------
@@ -3048,7 +3076,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         return {
             "today_done": db.one("SELECT COUNT(*) c FROM tasks WHERE status='done' AND substr(finished_at,1,10)=?",
                                  (today,))["c"],
-            "running": db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"],
+            "running": db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','awaiting_pmo','running')")["c"],
             "queued": db.one("SELECT COUNT(*) c FROM tasks WHERE status='queued'")["c"],
             "pending_approval": db.one("SELECT COUNT(*) c FROM tasks WHERE status='pending_approval'")["c"],
             "agents": [pub_agent(db, r) for r in db.q("SELECT * FROM agents ORDER BY id")],

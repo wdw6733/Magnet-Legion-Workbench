@@ -52,6 +52,10 @@ EVENT_STATE = {
     "verify_fail": "todo", "exception_raised": "waiting_human",
     "human_decided": None, "rerouted": "todo", "done": "done",
     "dead": "dead",
+    # 互联任务镜像事件
+    "awaiting_pmo": "waiting_human", "started": "running",
+    "progress": "running", "completed": "done", "failed": "dead",
+    "blocked": "waiting_human", "claimed": "leased",
 }
 
 
@@ -152,6 +156,14 @@ class DurableStore:
             elif ev["type"] == "human_decided":
                 state = json.loads(ev["payload"] or "{}").get("resume_state", state)
         return state
+
+    def mirror_event(self, wb_task_id, type_, actor="", payload=None):
+        """Mirror a workbench task event into the durable log (idempotent task)."""
+        task, _ = self.create_task(
+            title=(payload or {}).get("title") or f"wb-task-{wb_task_id}",
+            channel=str((payload or {}).get("channel_id") or ""),
+            idempotency_key=f"wb-task-{wb_task_id}", created_by="workbench")
+        return self._event(task["id"], type_, actor, payload or {})
 
     # -- lease / heartbeat / reclaim -----------------------------------
     def lease(self, tid, worker_id, ttl_seconds=1800):

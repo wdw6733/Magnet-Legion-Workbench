@@ -10,6 +10,7 @@ export const ADAPTER_LABEL: Record<Adapter, string> = {
   launcher_bridge: 'PC 启动器拉取桥',
   webhook_service: 'Webhook 服务',
   container_agent: '容器智能体（常开，有手脚）',
+  muse_network: 'Muse 互联工人（PMO 网关转发）',
   mock: 'Mock 联调',
 };
 
@@ -22,6 +23,7 @@ export const CONFIG_TEMPLATE: Record<Adapter, string> = {
   launcher_bridge: '{\n  "bridge_url": "http://<服务器地址>:<端口>",\n  "account": "account-1",\n  "secret_ref": "BRIDGE_TOKEN"\n}',
   webhook_service: '{\n  "webhook_url": "http://<服务器地址>:xxxx/hook",\n  "secret_ref": "WEBHOOK_SECRET"\n}',
   container_agent: '{\n  "webhook_url": "http://<服务器地址>:8932/hook"\n}',
+  muse_network: '{}',
   mock: '{}',
 };
 
@@ -57,6 +59,7 @@ export const STATUS_META: Record<TaskStatus, { label: string; cls: string }> = {
   pending_approval: { label: '待审批', cls: 'st-approval' },
   queued: { label: '排队中', cls: 'st-queued' },
   claimed: { label: '已认领', cls: 'st-claimed' },
+  awaiting_pmo: { label: '待PMO互联转发', cls: 'st-claimed' },
   running: { label: '执行中', cls: 'st-running' },
   review: { label: '待验收', cls: 'st-review' },
   done: { label: '已完成', cls: 'st-done' },
@@ -435,7 +438,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
       insecureTls: !!a.config_public?.insecure_tls,
       autoAccept: !!a.config_public?.auto_accept,
       skillIds: (a.config_public?.skill_ids as number[]) || [],
-      worker: String(a.config_public?.worker || ''),
+      worker: String(a.config_public?.worker || a.config_public?.worker_name || ''),
       scope: String(a.config_public?.scope || 'general'),
       account: String(a.config_public?.account || ''),
       memory: String(a.config_public?.memory || ''),
@@ -475,6 +478,12 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
         scope: form.scope || 'general',
         secret_ref: 'RELAY_LEADER_TOKEN',
       };
+      if (form.autoAccept) config.auto_accept = true;
+      if (form.skillIds.length) config.skill_ids = form.skillIds;
+    } else if (form.adapter === 'muse_network') {
+      if (!form.worker.trim()) return notify('请填互联工人名称', true);
+      config = { worker_name: form.worker.trim() };
+      if (form.account.trim()) config.connection_id = form.account.trim();
       if (form.autoAccept) config.auto_accept = true;
       if (form.skillIds.length) config.skill_ids = form.skillIds;
     } else if (form.adapter === 'launcher_bridge') {
@@ -711,6 +720,16 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                 </label>
                 <p className="form-hint">签名密钥与派单令牌不填在这里：部署时放工作台容器 secrets 目录，派单自动签名、退单自动改派下一位工人。</p>
               </>
+            ) : form.adapter === 'muse_network' ? (
+              <>
+                <label>互联工人名称
+                  <input value={form.worker} onChange={(e) => setForm({ ...form, worker: e.target.value })} placeholder="如：worker-1" spellCheck={false} />
+                </label>
+                <label>互联连接 ID（只存工作台，不回显；编辑留空不修改）
+                  <input value={form.account} onChange={(e) => setForm({ ...form, account: e.target.value })} placeholder="connection_id" spellCheck={false} />
+                </label>
+                <p className="form-hint">任务指派后进入「待 PMO 互联转发」，由 PMO 网关经 Muse 互联派给工人，回单用回调 Token 写回工作台。保存后点成员卡片「回调Token」生成令牌交给 PMO。</p>
+              </>
             ) : form.adapter === 'launcher_bridge' ? (
               <>
                 <label>拉取桥地址
@@ -761,7 +780,7 @@ export function AgentManager({ agents, skills, onClose, onChanged, notify }: Age
                 </div>
                 <div className="channel-card-actions">
                   <button className="btn btn-sm" onClick={() => ping(a)}>Ping</button>
-                  {['muse_relay', 'launcher_bridge', 'webhook_service', 'container_agent'].includes(a.adapter) && (
+                  {['muse_relay', 'launcher_bridge', 'webhook_service', 'container_agent', 'muse_network'].includes(a.adapter) && (
                     <button className="btn btn-sm" title="给外部执行端回调工作台用的身份令牌" onClick={() => genToken(a)}>回调Token</button>
                   )}
                   <button className="btn btn-sm" onClick={() => startEdit(a)}>编辑</button>
