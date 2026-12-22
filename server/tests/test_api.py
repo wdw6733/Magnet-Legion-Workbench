@@ -349,3 +349,27 @@ def test_checklist_channel_ownership(client, auth):
                 json={"text": "- 导入项", "target": "checklist", "channel_id": cid})
     items = client.get(f"/api/checklist?channel_id={cid}", headers=auth).json()
     assert any(i["title"] == "导入项" and i["channel_id"] == cid for i in items)
+
+
+def test_guest_readonly_login_and_revoke(client, auth):
+    # 总领导生成访客只读临时密码
+    r = client.post("/api/auth/guest", headers=auth, json={"ttl_hours": 24})
+    assert r.status_code == 200, r.text
+    guest_pw = r.json()["password"]
+    assert r.json()["read_only"] is True and r.json()["expires_at"]
+    # 访客登录：能看不能改
+    login = client.post("/api/auth/login", json={"password": guest_pw})
+    assert login.status_code == 200 and login.json()["role"] == "guest"
+    g = {"Authorization": f"Bearer {login.json()['token']}"}
+    assert client.get("/api/channels", headers=g).status_code == 200
+    assert client.get("/api/agents", headers=g).status_code == 200
+    assert client.post("/api/channels", headers=g, json={"name": "x"}).status_code == 403
+    assert client.delete("/api/tasks/1", headers=g).status_code == 403
+    assert client.patch("/api/agents/1", headers=g, json={"enabled": False}).status_code == 403
+    # 访客不能生成/撤销访客密码
+    assert client.post("/api/auth/guest", headers=g, json={}).status_code == 403
+    assert client.delete("/api/auth/guest", headers=g).status_code == 403
+    # 总领导撤销后访客 session 与密码立即失效
+    assert client.delete("/api/auth/guest", headers=auth).status_code == 200
+    assert client.get("/api/channels", headers=g).status_code == 401
+    assert client.post("/api/auth/login", json={"password": guest_pw}).status_code == 401

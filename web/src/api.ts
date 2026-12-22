@@ -270,8 +270,11 @@ export function getToken(): string {
 
 export function setToken(t: string) {
   if (t) localStorage.setItem(TOKEN_KEY, t);
-  else localStorage.removeItem(TOKEN_KEY);
+  else { localStorage.removeItem(TOKEN_KEY); localStorage.removeItem('mlw_role'); }
 }
+
+export function setRole(r: string) { localStorage.setItem('mlw_role', r); }
+export function getRole(): string { return localStorage.getItem('mlw_role') || 'leader'; }
 
 export class ApiError extends Error {
   status: number;
@@ -321,7 +324,7 @@ const del = <T>(path: string) => request<T>(path, { method: 'DELETE' });
 export const api = {
   authStatus: () => request<{ setup_done: boolean }>('/auth/status'),
   setup: (password: string) => post<{ token?: string }>('/auth/setup', { password }),
-  login: (password: string) => post<{ token: string }>('/auth/login', { password }),
+  login: (password: string) => post<{ token: string; role?: string; expires_at?: string }>('/auth/login', { password }),
   health: () =>
     request<{ ok: boolean; version?: string; agents_online?: number; tasks_running?: number }>('/health'),
   stats: () => request<Stats>('/stats'),

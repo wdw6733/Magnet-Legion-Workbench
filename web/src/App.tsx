@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
+  api, fileUrl, getRole, getServerUrl, getToken, setRole, setServerUrl, setToken, subscribeEvents,
   ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type BusinessSummary, type LedgerEntry, type MemoryItem, type NotifyFormat, type NotifySettings, type VideoQuota, type DurableException, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
 import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, fmtWait, healthDot, quotaText } from './components';
@@ -354,6 +354,7 @@ export default function App() {
               <span className="chat-tags">默认能力：{channel.default_tags.map((t) => <span key={t} className="tag-chip">{t}</span>)}</span>
             )}
             <span className="chat-conn">{sseOn ? '● 实时' : '○ 轮询兜底'}</span>
+            {getRole() === 'guest' && <span className="tag-chip" title="访客只读账号：可浏览全部界面，写操作会被后端拦截">👀 只读访客</span>}
             {channel && (
               <button className="btn btn-primary btn-sm" title="给目标，幕僚长拆解成子任务后确认派发"
                 onClick={() => setPlanOpen(true)}>🎯 给目标</button>
@@ -2077,8 +2078,9 @@ function AuthScreen({ state, onDone, onRetry, notify, toast }: {
         }
         notify('总领导密码已设置，欢迎入驻指挥台');
       } else {
-        const { token } = await api.login(password);
+        const { token, role } = await api.login(password);
         setToken(token);
+        setRole(role || 'leader');
       }
       await onDone();
     } catch (e) {

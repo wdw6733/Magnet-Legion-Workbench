@@ -163,7 +163,8 @@ def token_hash(token: str) -> str:
 # ---------------------------------------------------------------- DB layer
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, created_at TEXT);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, created_at TEXT,
+  role TEXT DEFAULT 'leader', expires_at TEXT);
 CREATE TABLE IF NOT EXISTS channels(
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT DEFAULT '',
   default_tags TEXT DEFAULT '[]', sort INTEGER DEFAULT 0, created_at TEXT);
@@ -1056,6 +1057,9 @@ class SetupIn(BaseModel):
 class LoginIn(BaseModel):
     password: str
 
+class GuestIn(BaseModel):
+    ttl_hours: float = 24  # 访客只读登录有效期（小时），上限 72
+
 class ChannelIn(BaseModel):
     name: str
     icon: str = ""
@@ -1265,6 +1269,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("ALTER TABLE checklist ADD COLUMN channel_id INTEGER")
     if "checklist_id" not in [r["name"] for r in db.q("PRAGMA table_info(tasks)")]:
         db.x("ALTER TABLE tasks ADD COLUMN checklist_id INTEGER")
+    sess_cols = [r["name"] for r in db.q("PRAGMA table_info(sessions)")]
+    if "role" not in sess_cols:
+        db.x("ALTER TABLE sessions ADD COLUMN role TEXT DEFAULT 'leader'")
+    if "expires_at" not in sess_cols:
+        db.x("ALTER TABLE sessions ADD COLUMN expires_at TEXT")
     seed(db)
 
     @asynccontextmanager
@@ -1410,13 +1419,30 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             schedule_notify(new_status, r)
         return r
 
-    def require_auth(authorization: str = Header(default="")) -> None:
+    def session_of(authorization: str) -> Optional[dict]:
         if not authorization.startswith("Bearer "):
-            raise HTTPException(401, "unauthorized")
-        row = db.one("SELECT token_hash FROM sessions WHERE token_hash=?",
+            return None
+        row = db.one("SELECT * FROM sessions WHERE token_hash=?",
                      (token_hash(authorization[7:]),))
         if not row:
+            return None
+        if row.get("expires_at") and row["expires_at"] <= now_iso():
+            db.x("DELETE FROM sessions WHERE token_hash=?", (row["token_hash"],))
+            return None
+        return row
+
+    def require_auth(request: Request, authorization: str = Header(default="")) -> None:
+        row = session_of(authorization)
+        if not row:
             raise HTTPException(401, "unauthorized")
+        # 访客只读：一切写操作后端硬拦截（改成员/删任务/下发/审批等全挡）
+        if (row.get("role") or "leader") == "guest" and request.method not in ("GET", "HEAD"):
+            raise HTTPException(403, "访客只读账号，不能修改")
+
+    def require_leader(authorization: str = Header(default="")) -> None:
+        row = session_of(authorization)
+        if not row or (row.get("role") or "leader") != "leader":
+            raise HTTPException(403, "仅总领导可操作")
 
     def require_agent(x_agent_token: str = Header(default="")) -> dict:
         if not x_agent_token:
@@ -2155,11 +2181,46 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         row = db.one("SELECT value FROM meta WHERE key='leader_password'")
         if not row:
             raise HTTPException(409, "not setup yet")
-        if not verify_password(body.password, row["value"]):
-            raise HTTPException(401, "wrong password")
-        token = secrets.token_urlsafe(32)
-        db.x("INSERT INTO sessions(token_hash,created_at) VALUES(?,?)", (token_hash(token), now_iso()))
-        return {"token": token}
+        if verify_password(body.password, row["value"]):
+            token = secrets.token_urlsafe(32)
+            db.x("INSERT INTO sessions(token_hash,created_at,role) VALUES(?,?,'leader')",
+                 (token_hash(token), now_iso()))
+            return {"token": token, "role": "leader"}
+        # 访客只读临时密码（总领导生成、限时、可撤销；过期即失效）
+        grow = db.one("SELECT value FROM meta WHERE key='guest_password'")
+        gexp = db.one("SELECT value FROM meta WHERE key='guest_expires_at'")
+        if grow and gexp and gexp["value"] > now_iso() and verify_password(body.password, grow["value"]):
+            token = secrets.token_urlsafe(32)
+            db.x("INSERT INTO sessions(token_hash,created_at,role,expires_at) VALUES(?,?,'guest',?)",
+                 (token_hash(token), now_iso(), gexp["value"]))
+            return {"token": token, "role": "guest", "expires_at": gexp["value"]}
+        raise HTTPException(401, "wrong password")
+
+    @app.get("/api/auth/guest", dependencies=[Depends(require_leader)])
+    def guest_status():
+        gexp = db.one("SELECT value FROM meta WHERE key='guest_expires_at'")
+        active = bool(db.one("SELECT value FROM meta WHERE key='guest_password'")
+                      and gexp and gexp["value"] > now_iso())
+        return {"active": active, "expires_at": gexp["value"] if active else None}
+
+    @app.post("/api/auth/guest", dependencies=[Depends(require_leader)])
+    def guest_create(body: GuestIn):
+        from datetime import timedelta
+        ttl = max(0.1, min(body.ttl_hours, 72))
+        expires = (datetime.now(timezone.utc) + timedelta(hours=ttl)).isoformat()
+        password = secrets.token_urlsafe(12)
+        db.x("INSERT INTO meta(key,value) VALUES('guest_password',?)"
+             " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (hash_password(password),))
+        db.x("INSERT INTO meta(key,value) VALUES('guest_expires_at',?)"
+             " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (expires,))
+        db.x("DELETE FROM sessions WHERE role='guest'")
+        return {"password": password, "expires_at": expires, "role": "guest", "read_only": True}
+
+    @app.delete("/api/auth/guest", dependencies=[Depends(require_leader)])
+    def guest_revoke():
+        db.x("DELETE FROM meta WHERE key IN ('guest_password','guest_expires_at')")
+        db.x("DELETE FROM sessions WHERE role='guest'")
+        return {"ok": True, "revoked": True}
 
     # ---------- channels ----------
     @app.get("/api/channels", dependencies=[Depends(require_auth)])
@@ -2858,8 +2919,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         # EventSource 无法带 Authorization 头，允许 ?token=（与 Bearer 二选一）
         auth = request.headers.get("authorization", "")
         candidate = auth[7:] if auth.startswith("Bearer ") else token
-        if not candidate or not db.one("SELECT token_hash FROM sessions WHERE token_hash=?",
-                                       (token_hash(candidate),)):
+        if not candidate or not session_of(f"Bearer {candidate}"):
             raise HTTPException(401, "unauthorized")
         queue: asyncio.Queue = asyncio.Queue()
         app.state.subscribers.add(queue)
