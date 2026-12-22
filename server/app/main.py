@@ -338,12 +338,49 @@ def pub_config(config: dict) -> dict:
     return out
 
 
+HEARTBEAT_FRESH_SECONDS = int(os.environ.get("HEARTBEAT_FRESH_SECONDS", "900"))
+AWAITING_ALERT_SECONDS = int(os.environ.get("AWAITING_PMO_ALERT_SECONDS", "1800"))
+
+
+def _age_seconds(iso) -> Optional[int]:
+    if not iso:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+    return max(0, int(time.time() - ts))
+
+
+def agent_presence(r: dict) -> tuple[str, str, Optional[int]]:
+    """诚实状态：online 只认新鲜心跳；互联成员无心跳概念，叫互联待命。"""
+    age = _age_seconds(r.get("last_heartbeat"))
+    if not r.get("enabled"):
+        return "disabled", "已停用", age
+    if r.get("adapter") == "muse_network":
+        return "network_standby", "互联待命", age
+    health = str(r.get("health") or "").lower()
+    if health in ("offline", "down", "error"):
+        return "offline", "离线", age
+    if age is None:
+        return "unknown", "无心跳", age
+    if age <= HEARTBEAT_FRESH_SECONDS:
+        return "online", "在线", age
+    return "stale", "心跳过期", age
+
+
 def pub_agent(db: DB, r: dict) -> dict:
-    running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running','awaiting_pmo')",
+    running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running')",
                      (r["id"],))["c"]
+    awaiting = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status='awaiting_pmo'",
+                      (r["id"],))["c"]
+    presence, presence_label, hb_age = agent_presence(r)
     return {"id": r["id"], "name": r["name"], "adapter": r["adapter"], "role": r["role"],
             "tags": jload(r["tags"], []), "enabled": bool(r["enabled"]), "health": r["health"],
-            "concurrency": r["concurrency"], "running": running, "weight": r["weight"],
+            "presence": presence, "presence_label": presence_label,
+            "heartbeat_age_seconds": hb_age,
+            "concurrency": r["concurrency"], "running": running, "awaiting": awaiting,
+            "weight": r["weight"],
             "last_heartbeat": r["last_heartbeat"],
             "has_api_key": bool(jload(r["config"], {}).get("api_key")),
             "config_public": pub_config(jload(r["config"], {}))}
@@ -992,6 +1029,14 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
          "attempts": r["attempts"], "needs_approval": bool(r["needs_approval"]),
          "checklist_id": r.get("checklist_id"),
          "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), [])}
+    if r["status"] in ("awaiting_pmo", "queued", "pending_approval", "claimed"):
+        ref = r.get("updated_at") if r["status"] == "awaiting_pmo" else r.get("created_at")
+        t["waiting_seconds"] = _age_seconds(ref)
+        t["waiting_overdue"] = bool(
+            r["status"] == "awaiting_pmo" and (t["waiting_seconds"] or 0) > AWAITING_ALERT_SECONDS)
+    else:
+        t["waiting_seconds"] = None
+        t["waiting_overdue"] = False
     if detail:
         t["events"] = db.q("SELECT id,kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id",
                            (r["id"],))
@@ -2045,6 +2090,24 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             except Exception:
                 pass
             try:
+                for r in db.q("SELECT * FROM tasks WHERE status='awaiting_pmo'"):
+                    age = _age_seconds(r.get("updated_at")) or 0
+                    if age <= AWAITING_ALERT_SECONDS:
+                        continue
+                    summary = (f"任务 #{r['id']}「{r['title']}」待 PMO 互联转发已超 "
+                               f"{AWAITING_ALERT_SECONDS // 60} 分钟，请转发或改派")
+                    dtask, _ = durable.create_task(
+                        title=r["title"], channel=str(r["channel_id"]),
+                        idempotency_key=f"wb-task-{r['id']}", created_by="workbench")
+                    if not durable.has_exception(dtask["id"], "blocked", summary):
+                        durable.raise_exception(dtask["id"], "blocked", summary,
+                                                options=["已转发", "改派他人", "取消任务"])
+                        publish("exception.raised", {"task_id": r["id"]})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            try:
                 cutoff = time.time() - lease_seconds
                 rows = db.q("SELECT * FROM tasks WHERE status IN ('claimed','running')"
                             " AND NOT (assign_mode='broadcast' AND parent_id IS NULL)")
@@ -2819,9 +2882,13 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     # ---------- system ----------
     @app.get("/api/health")
     def health():
-        online = db.one("SELECT COUNT(*) c FROM agents WHERE enabled=1 AND health='online'")["c"]
-        running = db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running','awaiting_pmo')")["c"]
-        return {"ok": True, "version": __version__, "agents_online": online, "tasks_running": running}
+        presences = [agent_presence(r)[0] for r in db.q("SELECT * FROM agents WHERE enabled=1")]
+        running = db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"]
+        awaiting = db.one("SELECT COUNT(*) c FROM tasks WHERE status='awaiting_pmo'")["c"]
+        return {"ok": True, "version": __version__,
+                "agents_online": presences.count("online"),
+                "agents_network_standby": presences.count("network_standby"),
+                "tasks_running": running, "tasks_awaiting_pmo": awaiting}
 
     # ---------- 技能库 ----------
     @app.get("/api/skills", dependencies=[Depends(require_auth)])
@@ -3076,7 +3143,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         return {
             "today_done": db.one("SELECT COUNT(*) c FROM tasks WHERE status='done' AND substr(finished_at,1,10)=?",
                                  (today,))["c"],
-            "running": db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','awaiting_pmo','running')")["c"],
+            "running": db.one("SELECT COUNT(*) c FROM tasks WHERE status IN ('claimed','running')")["c"],
+            "awaiting_pmo": db.one("SELECT COUNT(*) c FROM tasks WHERE status='awaiting_pmo'")["c"],
             "queued": db.one("SELECT COUNT(*) c FROM tasks WHERE status='queued'")["c"],
             "pending_approval": db.one("SELECT COUNT(*) c FROM tasks WHERE status='pending_approval'")["c"],
             "agents": [pub_agent(db, r) for r in db.q("SELECT * FROM agents ORDER BY id")],

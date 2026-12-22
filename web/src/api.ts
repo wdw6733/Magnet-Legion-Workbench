@@ -31,7 +31,11 @@ export interface Agent {
   role?: string;
   tags?: string[];
   enabled: boolean;
-  health?: string; // online | offline | unknown ...
+  health?: string; // 原始 health（仅参考）
+  presence?: string; // online | network_standby | stale | unknown | offline | disabled
+  presence_label?: string;
+  heartbeat_age_seconds?: number | null;
+  awaiting?: number;
   concurrency?: number;
   running?: number;
   weight?: number;
@@ -109,6 +113,8 @@ export interface Task {
   claimed_at?: string | null;
   finished_at?: string | null;
   attempts?: number;
+  waiting_seconds?: number | null;
+  waiting_overdue?: boolean;
   needs_approval?: boolean;
   checklist_id?: number | null;
   events?: TaskEvent[];
@@ -134,6 +140,7 @@ export type FeedItem =
 export interface Stats {
   today_done: number;
   running: number;
+  awaiting_pmo?: number;
   queued: number;
   pending_approval: number;
   agents?: Agent[];

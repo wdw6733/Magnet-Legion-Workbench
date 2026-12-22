@@ -259,6 +259,12 @@ class DurableStore:
                     {"exception_id": eid, "kind": kind})
         return self._one("SELECT * FROM durable_exceptions WHERE id=?", (eid,))
 
+    def has_exception(self, tid, kind, summary):
+        """同任务同类同摘要例外是否曾建过（任何状态），防巡检重复刷屏。"""
+        return self._one(
+            "SELECT id FROM durable_exceptions WHERE task_id=? AND kind=? AND summary=?",
+            (tid, kind, summary)) is not None
+
     def list_exceptions(self, state="pending"):
         return self._q(
             "SELECT e.*, t.title AS task_title, t.state AS task_state"

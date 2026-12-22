@@ -77,3 +77,33 @@ def test_muse_network_not_auto_claimed(client, auth):
         "channel_id": cid, "title": "普通任务", "body": "x",
         "assign_mode": "auto", "tags": ["dev"]})
     assert r.json()["status"] == "queued"
+
+
+def test_honest_presence_and_awaiting_counts(client, auth):
+    cid = client.get("/api/channels", headers=auth).json()[0]["id"]
+    r = client.post("/api/agents", headers=auth, json={
+        "name": "worker-z", "adapter": "muse_network", "tags": ["dev"],
+        "enabled": True, "concurrency": 2,
+        "config": {"connection_id": "c2", "worker_name": "worker-z"}})
+    agent = r.json()
+    # 互联成员不显示 online，而是互联待命
+    assert agent["presence"] == "network_standby"
+    assert agent["presence_label"] == "互联待命"
+    # 无心跳的普通成员不显示在线
+    for a in client.get("/api/agents", headers=auth).json():
+        if a["adapter"] != "muse_network" and a["enabled"]:
+            assert a["presence"] != "online" or (a["heartbeat_age_seconds"] or 10**9) <= 900
+    client.post("/api/tasks", headers=auth, json={
+        "channel_id": cid, "title": "等转发", "body": "x",
+        "assign_mode": "mention", "agent_id": agent["id"]})
+    stats = client.get("/api/stats", headers=auth).json()
+    assert stats["awaiting_pmo"] == 1
+    assert stats["running"] == 0  # awaiting 不算运行中
+    health = client.get("/api/health").json()
+    assert health["tasks_awaiting_pmo"] == 1
+    assert health["tasks_running"] == 0
+    assert health["agents_network_standby"] >= 1
+    task = [t for t in client.get("/api/tasks", headers=auth).json()
+            if t["status"] == "awaiting_pmo"][0]
+    assert task["waiting_seconds"] is not None
+    assert task["waiting_overdue"] is False

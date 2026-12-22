@@ -3,7 +3,7 @@ import {
   api, fileUrl, getServerUrl, getToken, setServerUrl, setToken, subscribeEvents,
   ApiError, type Agent, type AgentStat, type Attachment, type ChecklistItem, type DailyReport, type BusinessSummary, type LedgerEntry, type MemoryItem, type NotifyFormat, type NotifySettings, type VideoQuota, type DurableException, type PlanItem, type Schedule, type Skill, type Channel, type FeedItem, type Stats, type Task,
 } from './api';
-import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, healthDot, quotaText } from './components';
+import { AgentManager, Avatar, ChannelManager, Modal, SkillManager, TaskCard, fmtTime, fmtWait, healthDot, quotaText } from './components';
 
 type AuthState = 'checking' | 'setup' | 'login' | 'ready' | 'unreachable';
 
@@ -34,6 +34,7 @@ export default function App() {
   const [notifyOpen, setNotifyOpen] = useState(false);
   const [excOpen, setExcOpen] = useState(false);
   const [excCount, setExcCount] = useState<number | null>(null);
+  const [showAllMembers, setShowAllMembers] = useState(false);
   const [fold, setFold] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem('legion-fold') || '{}'); } catch { return {}; }
   });
@@ -211,7 +212,10 @@ export default function App() {
     );
   }
 
-  const onlineCount = agents.filter((a) => a.enabled && healthDot(a).cls === 'dot-on').length;
+  const onlineCount = agents.filter((a) => a.enabled && a.presence === 'online').length;
+  const standbyCount = agents.filter((a) => a.enabled && a.presence === 'network_standby').length;
+  const inHandAgents = agents.filter((a) => (a.running ?? 0) + (a.awaiting ?? 0) > 0);
+  const visibleAgents = showAllMembers ? agents : inHandAgents;
 
   return (
     <div className="layout">
@@ -228,13 +232,25 @@ export default function App() {
           <Stat label="运行中" value={stats?.running ?? 0} cls="stat-running" active={statusFilter === 'running'} onClick={() => setStatusFilter(statusFilter === 'running' ? '' : 'running')} />
           <Stat label="排队" value={stats?.queued ?? 0} cls="stat-queued" active={statusFilter === 'queued'} onClick={() => setStatusFilter(statusFilter === 'queued' ? '' : 'queued')} />
           <Stat label="待审批" value={stats?.pending_approval ?? 0} cls="stat-approval" highlight={(stats?.pending_approval ?? 0) > 0} active={statusFilter === 'pending_approval'} onClick={() => setStatusFilter(statusFilter === 'pending_approval' ? '' : 'pending_approval')} />
-          <Stat label="成员在线" value={`${onlineCount}/${agents.length}`} cls="stat-agents" onClick={() => setAgentMgrOpen(true)} />
+          <Stat label="待转发" value={stats?.awaiting_pmo ?? 0} cls="stat-awaiting" highlight={(stats?.awaiting_pmo ?? 0) > 0} active={statusFilter === 'awaiting_pmo'} onClick={() => setStatusFilter(statusFilter === 'awaiting_pmo' ? '' : 'awaiting_pmo')} />
+          <Stat label="成员状态" value={`${onlineCount}在线·${standbyCount}待命/${agents.length}`} cls="stat-agents" onClick={() => setAgentMgrOpen(true)} />
         </div>
         <div className="top-actions">
           <button className="btn btn-sm" onClick={() => setAgentMgrOpen(true)}>🤖 智能体管理</button>
           <button className="icon-btn" title="后端地址与账号设置" onClick={() => setSettingsOpen(true)}>⚙</button>
         </div>
       </header>
+      <nav className="opc-toolbar" aria-label="经营入口">
+        <button className="opc-tool" onClick={() => setExcOpen(true)}>📥 例外收件箱{(excCount ?? 0) > 0 && <span className="channel-badge exc-badge">{excCount}</span>}</button>
+        <button className="opc-tool" onClick={() => setPerfOpen(true)}>📊 绩效</button>
+        <button className="opc-tool" onClick={() => setVquotaOpen(true)}>🎬 视频额度</button>
+        <button className="opc-tool" onClick={() => setReportOpen(true)}>📰 每日战报</button>
+        <button className="opc-tool" onClick={() => setBusinessOpen(true)}>💼 经营看板</button>
+        <button className="opc-tool" onClick={() => setSchedOpen(true)}>⏰ 定时任务</button>
+        <button className="opc-tool" onClick={() => setMemoryOpen(true)}>🧠 公司记忆</button>
+        <button className="opc-tool" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
+        <button className="opc-tool" onClick={() => setNotifyOpen(true)}>🔔 通知设置</button>
+      </nav>
 
       <div className="main">
         {/* ---------- 左侧：频道 + 成员 ---------- */}
@@ -271,11 +287,11 @@ export default function App() {
           </nav>)}
 
           <div className="side-section-title">
-            <button className="fold-btn" onClick={() => toggleFold('agents')}>{fold.agents ? '▸' : '▾'} 军团成员（{agents.length}）</button>
+            <button className="fold-btn" onClick={() => toggleFold('agents')}>{fold.agents ? '▸' : '▾'} 军团成员（在手 {inHandAgents.length}/{agents.length}）</button>
             <button className="link-btn" onClick={() => setAgentMgrOpen(true)}>管理</button>
           </div>
           {!fold.agents && (<div className="member-list">
-            {agents.map((a) => {
+            {visibleAgents.map((a) => {
               const dot = healthDot(a);
               return (
                 <div key={a.id} className={`member-item ${a.enabled ? '' : 'member-disabled'}`} title={a.role || ''}>
@@ -288,7 +304,7 @@ export default function App() {
                       {a.name}
                       {(a.running ?? 0) > 0 && <span className="running-chip">▶ {a.running}</span>}
                     </div>
-                    <div className="member-role">{a.role || dot.label}</div>
+                    <div className="member-role">{dot.label}{(a.awaiting ?? 0) > 0 ? ` · 待转发 ${a.awaiting}` : ''}{a.role ? ` · ${a.role}` : ''}</div>
                     <div className="tag-row">
                       {(a.tags || []).slice(0, 4).map((t) => <span key={t} className="tag-chip">{t}</span>)}
                     </div>
@@ -297,6 +313,12 @@ export default function App() {
               );
             })}
             {agents.length === 0 && <div className="empty-hint">还没有成员，点「智能体管理」接入。</div>}
+            {agents.length > 0 && visibleAgents.length === 0 && <div className="empty-hint">当前没有成员在手任务。</div>}
+            {agents.length > inHandAgents.length && (
+              <button className="kanban-more" onClick={() => setShowAllMembers((v) => !v)}>
+                {showAllMembers ? '只看在手成员' : `展开全部 ${agents.length} 位成员`}
+              </button>
+            )}
           </div>)}
 
           <div className="side-section-title">
@@ -309,51 +331,20 @@ export default function App() {
               <button className="link-btn" onClick={() => setImportOpen(true)}>导入</button>
             </span>
           </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setExcOpen(true); setSidebarOpen(false); }}>
-              📥 例外收件箱{(excCount ?? 0) > 0 && <span className="channel-badge exc-badge">{excCount}</span>}
-            </button>
-            <button className="link-btn" onClick={() => { setExcOpen(true); setSidebarOpen(false); }}>
-              {(excCount ?? 0) > 0 ? '去拍板' : '查看'}
-            </button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => setSkillMgrOpen(true)}>🧩 技能库（{skills.length}）</button>
-            <button className="link-btn" onClick={() => setSkillMgrOpen(true)}>管理</button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setMemoryOpen(true); setSidebarOpen(false); }}>🧠 公司记忆</button>
-            <button className="link-btn" onClick={() => { setMemoryOpen(true); setSidebarOpen(false); }}>查看</button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setPerfOpen(true); setSidebarOpen(false); }}>📊 绩效</button>
-            <button className="link-btn" onClick={() => { setPerfOpen(true); setSidebarOpen(false); }}>查看</button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setVquotaOpen(true); setSidebarOpen(false); }}>🎬 视频额度</button>
-            <button className="link-btn" onClick={() => { setVquotaOpen(true); setSidebarOpen(false); }}>查看</button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setSchedOpen(true); setSidebarOpen(false); }}>⏰ 定时任务</button>
-            <button className="link-btn" onClick={() => { setSchedOpen(true); setSidebarOpen(false); }}>管理</button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setReportOpen(true); setSidebarOpen(false); }}>📰 每日战报</button>
-            <button className="link-btn" onClick={() => { setReportOpen(true); setSidebarOpen(false); }}>查看</button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setBusinessOpen(true); setSidebarOpen(false); }}>💼 经营看板</button>
-            <button className="link-btn" onClick={() => { setBusinessOpen(true); setSidebarOpen(false); }}>查看</button>
-          </div>
-          <div className="side-section-title">
-            <button className="fold-btn" onClick={() => { setNotifyOpen(true); setSidebarOpen(false); }}>🔔 通知设置</button>
-            <button className="link-btn" onClick={() => { setNotifyOpen(true); setSidebarOpen(false); }}>设置</button>
-          </div>
         </aside>
         {sidebarOpen && <div className="sidebar-mask only-mobile" onClick={() => setSidebarOpen(false)} />}
 
         {/* ---------- 中间：看板 ---------- */}
         <section className="kanban-wrap">
+          <nav className="mobile-channels only-mobile" aria-label="频道切换">
+            {channels.map((c) => (
+              <button key={c.id} className={`mobile-channel ${c.id === channelId ? 'mobile-channel-on' : ''}`}
+                onClick={() => setChannelId(c.id)}>
+                {c.icon || '💬'} {c.name}
+                {(pendingByChannel.get(c.id) || 0) > 0 && <span className="channel-badge">{pendingByChannel.get(c.id)}</span>}
+              </button>
+            ))}
+          </nav>
           <div className="chat-head">
             <span className="chat-title">{channel ? `${channel.icon || '💬'} ${channel.name}` : '选择频道'}</span>
             {channel?.default_agent_id ? (
@@ -379,7 +370,7 @@ export default function App() {
           </div>
           {channel && <Composer channel={channel} agents={agents} notify={notify} onSent={() => void loadAll()} />}
           {statusFilter && (
-            <div className="filter-bar">只看「{{ done: '今日完成', running: '运行中', queued: '排队', pending_approval: '待审批' }[statusFilter] || statusFilter}」任务
+            <div className="filter-bar">只看「{{ done: '今日完成', running: '运行中', awaiting_pmo: '待PMO互联转发', queued: '排队', pending_approval: '待审批' }[statusFilter] || statusFilter}」任务
               <button className="link-btn" onClick={() => setStatusFilter('')}>清除筛选 ✕</button>
             </div>
           )}
@@ -525,7 +516,7 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
   const checks = checklist.filter((c) => c.channel_id === channelId || c.channel_id == null);
   const mine = tasks.filter((t) => t.channel_id === channelId)
     .filter((t) => !statusFilter || (statusFilter === 'running'
-      ? ['claimed', 'awaiting_pmo', 'running'].includes(t.status) : t.status === statusFilter))
+      ? ['claimed', 'running'].includes(t.status) : t.status === statusFilter))
     .sort((a, b) => b.id - a.id);
   const defaultName = channel?.default_agent_id
     ? agents.find((a) => a.id === channel.default_agent_id)?.name : null;
@@ -552,12 +543,17 @@ function Kanban({ channelId, checklist, tasks, agents, channel, statusFilter, no
             <div className="kanban-col-head">{col.label}<span>{total}</span></div>
             <div className="kanban-col-body">
               {shownTasks.map((t) => (
-                <button key={`t${t.id}`} className={`kcard ${['blocked', 'failed'].includes(t.status) ? 'kcard-bad' : ''}`}
+                <button key={`t${t.id}`} className={`kcard ${['blocked', 'failed'].includes(t.status) || t.waiting_overdue ? 'kcard-bad' : ''}`}
                   onClick={() => onOpenTask(t.id)}>
                   <span className="kcard-title">#{t.id} {t.title}</span>
                   <span className="kcard-meta">
                     <span className="badge st-queued">{TASK_BADGE[t.status] || t.status}</span>
                     <span>{t.agent_name || '未认领'}</span>
+                    {t.waiting_seconds != null && (
+                      <span className={t.waiting_overdue ? 'wait-overdue' : ''}>
+                        {t.waiting_overdue ? '⏰ ' : ''}已等 {fmtWait(t.waiting_seconds)}
+                      </span>
+                    )}
                     {t.priority != null && t.priority !== '' && <span>优先级 {String(t.priority)}</span>}
                     <span>{fmtTime(t.updated_at || t.created_at)}</span>
                   </span>
@@ -1835,6 +1831,8 @@ function Composer({ channel, agents, notify, onSent }: {
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [composerOpen, setComposerOpen] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -1842,9 +1840,18 @@ function Composer({ channel, agents, notify, onSent }: {
   }, [channel.id, channel.default_tags]);
 
   const tagPool = useMemo(() => {
-    const s = new Set<string>(channel.default_tags || []);
-    agents.forEach((a) => (a.tags || []).forEach((t) => s.add(t)));
-    return [...s];
+    // 标签清洗：去空白/大小写去重，丢弃 All、含分隔符的长串等脏标签
+    const seen = new Map<string, string>();
+    const add = (raw: string) => {
+      const t = (raw || '').trim();
+      if (!t || t.length > 16 || /[、，,;；/\\|\s]/.test(t)) return;
+      const key = t.toLowerCase();
+      if (key === 'all') return;
+      if (!seen.has(key)) seen.set(key, /^[a-z0-9_-]+$/i.test(t) ? key : t);
+    };
+    (channel.default_tags || []).forEach(add);
+    agents.forEach((a) => (a.tags || []).forEach(add));
+    return [...seen.values()].sort();
   }, [channel.default_tags, agents]);
 
   const mentionCandidates = useMemo(() => {
@@ -1928,7 +1935,11 @@ function Composer({ channel, agents, notify, onSent }: {
   }
 
   return (
-    <div className="composer">
+    <div className={`composer ${composerOpen ? 'composer-open' : ''}`}>
+      <button className="composer-mobile-toggle only-mobile" onClick={() => setComposerOpen((v) => !v)}>
+        {composerOpen ? '▾ 收起发任务' : '📋 发任务 / 发言'}
+      </button>
+      <div className="composer-body">
       <div className="composer-bar">
         <div className="mode-switch">
           <button className={mode === 'message' ? 'mode-on' : ''} onClick={() => setMode('message')}>💬 发言</button>
@@ -1961,8 +1972,10 @@ function Composer({ channel, agents, notify, onSent }: {
 
       {mode === 'task' && tagPool.length > 0 && (
         <div className="composer-tags">
-          <span className="composer-tags-label">能力要求：</span>
-          {tagPool.map((t) => (
+          <button className="composer-tags-label link-btn" onClick={() => setTagsOpen((v) => !v)}>
+            {tagsOpen ? '▾' : '▸'} 能力要求{selectedTags.length > 0 ? `（已选 ${selectedTags.length}）` : ''}
+          </button>
+          {tagsOpen && tagPool.map((t) => (
             <button
               key={t}
               className={`tag-toggle ${selectedTags.includes(t) ? 'tag-on' : ''}`}
@@ -2028,6 +2041,7 @@ function Composer({ channel, agents, notify, onSent }: {
         <button className="btn btn-primary btn-send" disabled={sending || uploading || (!text.trim() && attachments.length === 0)} onClick={() => void send()}>
           {sending ? '发送中…' : mode === 'task' ? '下发任务' : '发送'}
         </button>
+      </div>
       </div>
     </div>
   );

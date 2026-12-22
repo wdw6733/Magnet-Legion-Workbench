@@ -49,10 +49,25 @@ export function Avatar({ name, size = 34 }: { name: string; size?: number }) {
 
 export function healthDot(agent: Agent): { cls: string; label: string } {
   if (!agent.enabled) return { cls: 'dot-off', label: '已停用' };
-  const h = (agent.health || '').toLowerCase();
-  if (h === 'online' || h === 'ok' || h === 'healthy') return { cls: 'dot-on', label: '在线' };
-  if (h === 'offline' || h === 'down' || h === 'error') return { cls: 'dot-err', label: '离线' };
-  return { cls: 'dot-unknown', label: agent.health || '未知' };
+  // 诚实状态：以后端 presence 为准，online 只认新鲜心跳
+  switch (agent.presence) {
+    case 'online': return { cls: 'dot-on', label: '在线' };
+    case 'network_standby': return { cls: 'dot-network', label: '互联待命' };
+    case 'stale': return { cls: 'dot-unknown', label: '心跳过期' };
+    case 'offline': return { cls: 'dot-err', label: '离线' };
+    case 'unknown': return { cls: 'dot-unknown', label: '无心跳' };
+    default: break;
+  }
+  if (agent.adapter === 'muse_network') return { cls: 'dot-network', label: '互联待命' };
+  return { cls: 'dot-unknown', label: '无心跳' };
+}
+
+export function fmtWait(seconds?: number | null): string {
+  if (seconds == null) return '';
+  if (seconds < 60) return `${seconds}秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}分钟`;
+  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)}小时`;
+  return `${(seconds / 86400).toFixed(1)}天`;
 }
 
 export const STATUS_META: Record<TaskStatus, { label: string; cls: string }> = {

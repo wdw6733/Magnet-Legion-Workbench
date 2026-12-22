@@ -617,3 +617,65 @@ h4.md-h { font-size: 14px; } h5.md-h, h6.md-h { font-size: 13px; }
 .vquota-form { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; }
 .vquota-form input { width: 100%; box-sizing: border-box; }
 .vquota-cfg { margin-top: 14px; font-size: 13px; color: var(--muted); }
+
+/* ---------- 诚实状态 / OPC 工具条 / 移动端看板优先 ---------- */
+.dot-network { background: var(--accent-2); box-shadow: 0 0 6px var(--accent-2); }
+.stat-awaiting .stat-value { color: var(--accent-2); }
+.wait-overdue { color: var(--red); font-weight: 700; }
+.opc-toolbar {
+  display: flex; gap: 6px; padding: 6px 16px; overflow-x: auto; scrollbar-width: thin;
+  background: rgba(14, 20, 32, 0.65); border-bottom: 1px solid var(--border); flex-shrink: 0;
+}
+.opc-tool {
+  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  padding: 5px 12px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--panel); font-size: 13px;
+}
+.opc-tool:hover { border-color: var(--accent); color: #fff; }
+.mobile-channels { display: none; }
+.composer-mobile-toggle { display: none; }
+
+@media (max-width: 1200px) {
+  .topbar { flex-wrap: wrap; gap: 6px 10px; padding: 6px 10px; }
+  .brand-name { font-size: 15px; }
+  .brand-mark { width: 30px; height: 30px; font-size: 16px; }
+  .stats-bar {
+    order: 3; width: 100%; margin-left: 0; flex-wrap: nowrap; overflow-x: auto;
+    scrollbar-width: none; padding-bottom: 2px;
+  }
+  .stats-bar::-webkit-scrollbar { display: none; }
+  .stat {
+    flex-direction: row; align-items: baseline; gap: 5px; min-width: 0;
+    padding: 2px 10px; border-radius: 999px; white-space: nowrap;
+  }
+  .stat-value { font-size: 13px; }
+  .stat-label { font-size: 11px; }
+  .opc-toolbar { padding: 5px 10px; }
+  .mobile-channels {
+    display: flex; gap: 6px; padding: 8px 10px 0; overflow-x: auto; scrollbar-width: none;
+  }
+  .mobile-channels::-webkit-scrollbar { display: none; }
+  .mobile-channel {
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px;
+    background: var(--panel); font-size: 13px;
+  }
+  .mobile-channel-on { border-color: var(--accent); background: rgba(34, 211, 238, 0.14); color: #fff; }
+  .chat-head { padding: 8px 10px; gap: 8px; }
+  .chat-tags { display: none; }
+  /* 发任务收成底部抽屉，首屏让给看板 */
+  .kanban-wrap .composer {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+    background: var(--bg-2); border-top: 1px solid var(--border);
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.45);
+  }
+  .composer-mobile-toggle {
+    display: block; width: 100%; padding: 12px; font-weight: 700; font-size: 14px;
+    color: var(--accent); text-align: center;
+  }
+  .composer .composer-body { display: none; }
+  .composer.composer-open .composer-body {
+    display: block; max-height: 68dvh; overflow-y: auto; padding-bottom: 8px;
+  }
+  .kanban { padding: 10px 10px 64px; }
+}
