@@ -235,13 +235,15 @@ def test_switch_validation_and_redline_not_bypassed(client, auth):
     task = make_task(client, auth)
     db_exec(client, "UPDATE tasks SET status='running',agent_id=? WHERE id=?",
             (agent["id"], task["id"]))
-    # 换给同一个人 / 不存在 / 已完成 → 拒绝
-    assert client.post(f"/api/tasks/{task['id']}/switch", headers=auth,
-                       json={"agent_id": agent["id"]}).status_code == 400
+    # 不存在 → 拒绝；换给同一个人 = 粘性会话原执行者续跑（第四批）
     assert client.post(f"/api/tasks/{task['id']}/switch", headers=auth,
                        json={"agent_id": 99999}).status_code == 404
-    db_exec(client, "UPDATE tasks SET status='done' WHERE id=?", (task["id"],))
-    assert client.post(f"/api/tasks/{task['id']}/switch", headers=auth,
+    r = client.post(f"/api/tasks/{task['id']}/switch", headers=auth,
+                    json={"agent_id": agent["id"]})
+    assert r.status_code == 200 and r.json()["sticky"] is True
+    cont_id = r.json()["new_task_id"]
+    db_exec(client, "UPDATE tasks SET status='done' WHERE id=?", (cont_id,))
+    assert client.post(f"/api/tasks/{cont_id}/switch", headers=auth,
                        json={"agent_id": other["id"]}).status_code == 409
 
     # 红线未批过的卡换人续跑仍进等拍板，不绕过审批

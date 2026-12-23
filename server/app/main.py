@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from . import __version__
 from .durable import DurableStore
 from . import shadow as shadow_mod
+from . import batch4 as batch4_mod
 
 logger = logging.getLogger(__name__)
 
@@ -495,6 +496,9 @@ def pub_agent(db: DB, r: dict, quota_data: Any = None) -> dict:
     return {"id": r["id"], "name": r["name"], "adapter": r["adapter"], "role": r["role"],
             "tags": jload(r["tags"], []), "enabled": bool(r["enabled"]), "health": r["health"],
             "tier": agent_tier(r),
+            "slot": batch4_mod.agent_slot(jload(r["config"], {})),
+            "slot_label": batch4_mod.SLOT_LABELS[
+                batch4_mod.agent_slot(jload(r["config"], {}))],
             "presence": presence, "presence_label": presence_label,
             "heartbeat_age_seconds": hb_age,
             "quota": match_agent_quota(r, quota_data),
@@ -1181,6 +1185,8 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
          "claimed_at": r["claimed_at"], "finished_at": r["finished_at"],
          "attempts": r["attempts"], "needs_approval": bool(r["needs_approval"]),
          "checklist_id": r.get("checklist_id"),
+         "reviewed_at": r.get("reviewed_at"),
+         "handoff_path": r.get("handoff_path"),
          "type_id": r.get("type_id"), "type_name": type_name,
          "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), []),
          "risk_note": risk_note(r["title"], r["body"], bool(r["needs_approval"]))
@@ -1294,6 +1300,9 @@ class AgentIn(BaseModel):
 class TierIn(BaseModel):
     tier: str
 
+class SlotIn(BaseModel):
+    slot: str
+
 class AgentPatch(BaseModel):
     name: Optional[str] = None
     adapter: Optional[str] = None
@@ -1394,7 +1403,8 @@ class SteerIn(BaseModel):
     content: str = ""
 
 class SwitchIn(BaseModel):
-    agent_id: int
+    # 粘性会话：不传 agent_id = 默认锁原执行者续跑（不可用才需另选）
+    agent_id: Optional[int] = None
     note: str = ""
 
 class SnapshotIn(BaseModel):
@@ -1403,6 +1413,11 @@ class SnapshotIn(BaseModel):
 class ReviewIn(BaseModel):
     action: str
     opinion: str = ""
+
+class ArtifactReviewIn(BaseModel):
+    action: str  # confirm 确认交付 | return 打回重做 | peer 转交评审
+    opinion: str = ""
+    agent_id: Optional[int] = None  # peer 时的评审执行者
 
 class HeartbeatIn(BaseModel):
     stage: str = ""
@@ -1517,6 +1532,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("ALTER TABLE tasks ADD COLUMN race TEXT DEFAULT ''")
     if "race_stage" not in task_cols:
         db.x("ALTER TABLE tasks ADD COLUMN race_stage TEXT")
+    task_cols = [r["name"] for r in db.q("PRAGMA table_info(tasks)")]
+    if "reviewed_at" not in task_cols:
+        db.x("ALTER TABLE tasks ADD COLUMN reviewed_at TEXT")
+    if "handoff_path" not in task_cols:
+        db.x("ALTER TABLE tasks ADD COLUMN handoff_path TEXT")
     sess_cols = [r["name"] for r in db.q("PRAGMA table_info(sessions)")]
     if "role" not in sess_cols:
         db.x("ALTER TABLE sessions ADD COLUMN role TEXT DEFAULT 'leader'")
@@ -1777,8 +1797,23 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         ch = db.one("SELECT default_tags FROM channels WHERE id=?", (task["channel_id"],))
         return jload(ch["default_tags"], []) if ch else []
 
-    def score_agent(agent: dict, req: list[str]) -> Optional[float]:
-        """能力硬匹配：有要求标签时必须至少命中一个；再按覆盖率/权重/健康/成功率/负载打分。"""
+    def task_wanted_slot(task: dict) -> str:
+        type_name = None
+        if task.get("type_id"):
+            trow = db.one("SELECT name FROM task_types WHERE id=?",
+                          (task["type_id"],))
+            type_name = trow["name"] if trow else None
+        return batch4_mod.type_slot(type_name, jload(task.get("tags"), []))
+
+    def task_sensitive(task: dict) -> bool:
+        return bool(batch4_mod.sensitive_hits(
+            f"{task.get('title') or ''}\n{task.get('body') or ''}"))
+
+    def score_agent(agent: dict, req: list[str],
+                    wanted_slot: str = "flex",
+                    sensitive: bool = False) -> Optional[float]:
+        """能力硬匹配：有要求标签时必须至少命中一个（对应槽位成员视为
+        命中本类活）；分槽优先对应槽位；敏感任务备用成员直接出局。"""
         if not agent["enabled"] or agent["health"] in ("offline", "unhealthy"):
             return None
         # 互联成员靠 PMO 网关转发，不参与自动认领（@指定/频道默认不受限）
@@ -1794,11 +1829,14 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             media = {"video", "image", "视频", "生图", "图片", "media-gen"}
             if not (set(req) & media):
                 return None
+        slot = batch4_mod.agent_slot(jload(agent.get("config"), {}))
+        if sensitive and agent_tier(agent) == "backup":
+            return None  # 脱敏红线：敏感任务不回退备用
         if req:
             hit = len(tags & set(req))
-            if hit == 0:
+            if hit == 0 and not (wanted_slot != "flex" and slot == wanted_slot):
                 return None
-            coverage = hit / len(req)
+            coverage = hit / len(req) if hit else 0.5
         else:
             coverage = 0.5
         hist = db.one("SELECT SUM(status='done') d, SUM(status='failed') f FROM tasks WHERE agent_id=?",
@@ -1806,15 +1844,19 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         done, failed = hist["d"] or 0, hist["f"] or 0
         success = (done / (done + failed)) if (done + failed) else 0.5
         health_bonus = 10 if agent["health"] == "online" else 3
-        return coverage * 50 + float(agent["weight"]) * 10 + success * 20 + health_bonus - running * 2
+        return (coverage * 50 + float(agent["weight"]) * 10 + success * 20
+                + health_bonus - running * 2
+                + batch4_mod.slot_bonus(wanted_slot, slot))
 
     def eligible_agents(task: dict, exclude: set[int]) -> list[tuple[float, dict]]:
         req = required_tags(task)
+        wanted = task_wanted_slot(task)
+        sensitive = task_sensitive(task)
         scored = []
         for a in db.q("SELECT * FROM agents"):
             if a["id"] in exclude:
                 continue
-            s = score_agent(a, req)
+            s = score_agent(a, req, wanted, sensitive)
             if s is not None:
                 scored.append((s, a))
         scored.sort(key=lambda x: -x[0])
@@ -1831,6 +1873,29 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         add_message(task["channel_id"], "agent", agent["id"], agent["name"],
                     f"接单 ✅ 「{task['title']}」交给我（{agent['role'] or agent['adapter']}）")
         return r
+
+    def backup_guard(task: dict, agent: dict) -> Optional[dict]:
+        """脱敏红线守卫（派给备用执行者前最后一道）：
+        强敏感直接拦下并明示原因（任务标阻塞，不派发）；
+        弱密钥样式自动打码后再派。主力执行者不受影响。返回阻塞行或 None。"""
+        if agent_tier(agent) != "backup":
+            return None
+        text = f"{task.get('title') or ''}\n{task.get('body') or ''}"
+        reason = batch4_mod.backup_block_reason(text)
+        if reason:
+            add_event(task["id"], "backup_blocked", reason)
+            add_message(task["channel_id"], "system", None, "系统",
+                        f"🛡️ 任务「{task['title']}」未派给备用执行者"
+                        f"「{agent['name']}」：{reason}")
+            return set_task(task["id"], status="blocked", error=reason,
+                            agent_id=agent["id"], last_heartbeat=now_iso())
+        masked_body, changed_b = batch4_mod.mask_sensitive(task.get("body"))
+        masked_title, changed_t = batch4_mod.mask_sensitive(task.get("title"))
+        if changed_b or changed_t:
+            set_task(task["id"], body=masked_body, title=masked_title)
+            add_event(task["id"], "backup_masked",
+                      "派给备用执行者前已自动脱敏（密钥样式打码）")
+        return None
 
     def dispatch(task: dict, bg: Optional[BackgroundTasks] = None,
                  force_agent_id: Optional[int] = None) -> dict:
@@ -1861,7 +1926,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 add_message(task["channel_id"], "system", None, "系统",
                             f"@{agent['name']} 当前未启用/离线，任务「{task['title']}」已挂起排队，请启用后改派。")
                 return r
-            r = assign(task, agent)
+            blocked = backup_guard(task, agent)
+            if blocked:
+                return blocked
+            r = assign(get_task(task["id"]), agent)
             schedule(r["id"])
             return r
 
@@ -1879,6 +1947,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                            "'queued',?,0,?,?)",
                            (task["channel_id"], task["title"], task["body"], task["tags"],
                             task["priority"], task["id"], now_iso(), now_iso()))
+                if backup_guard(get_task(cid), agent):
+                    continue
                 child = assign(get_task(cid), agent)
                 schedule(child["id"])
             add_message(task["channel_id"], "system", None, "系统",
@@ -1893,7 +1963,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             add_message(task["channel_id"], "system", None, "系统",
                         f"任务「{task['title']}」暂无合格成员认领（能力标签/启用/健康/并发），已排队等待。")
             return r
-        r = assign(task, cands[0][1])
+        blocked = backup_guard(task, cands[0][1])
+        if blocked:
+            return blocked
+        r = assign(get_task(task["id"]), cands[0][1])
         schedule(r["id"])
         return r
 
@@ -2288,7 +2361,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 headers = {"Content-Type": "application/json"}
                 if secret:
                     headers["Authorization"] = f"Bearer {secret}"
-                user_content: object = (f"# {task['title']}\n\n{task['body']}"
+                body_text = task['body'] or ""
+                if agent_tier(agent) == "backup":
+                    body_text = batch4_mod.mask_sensitive(body_text)[0]
+                user_content: object = (f"# {task['title']}\n\n{body_text}"
                                         + steer_context(task_id, adapter, "本轮派发带入"))
                 atts = jload(task.get("attachments"), [])
                 img_atts = [a for a in atts if str(a.get("mime", "")).startswith("image/")
@@ -2995,6 +3071,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             a = pub_agent(db, r, quota_data)
             out.append({k: a[k] for k in
                         ("id", "name", "adapter", "role", "tags", "enabled", "tier",
+                         "slot", "slot_label",
                          "presence", "presence_label", "heartbeat_age_seconds",
                          "quota", "last_failure", "running", "awaiting")})
         return out
@@ -3010,6 +3087,21 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         cfg = {**jload(r["config"], {}), "tier": body.tier}
         db.x("UPDATE agents SET config=? WHERE id=?", (json.dumps(cfg), aid))
         return {"id": aid, "tier": body.tier}
+
+    @app.patch("/api/agents/{aid}/slot",
+               dependencies=[Depends(require_overview_auth)])
+    def patch_agent_slot(aid: int, body: SlotIn):
+        """只改分槽角色（video/code/writing/flex），写 config.slot。"""
+        if body.slot not in batch4_mod.SLOTS:
+            raise HTTPException(
+                400, f"slot 只能是 {'/'.join(batch4_mod.SLOTS)}")
+        r = db.one("SELECT * FROM agents WHERE id=?", (aid,))
+        if not r:
+            raise HTTPException(404, "agent not found")
+        cfg = {**jload(r["config"], {}), "slot": body.slot}
+        db.x("UPDATE agents SET config=? WHERE id=?", (json.dumps(cfg), aid))
+        return {"id": aid, "slot": body.slot,
+                "slot_label": batch4_mod.SLOT_LABELS[body.slot]}
 
     @app.get("/api/agents/stats", dependencies=[Depends(require_auth)])
     def agents_stats():
@@ -3273,6 +3365,22 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                         body.assign_mode = "mention"
                         body.agent_id = agent["id"]
                         via_channel_default = agent["name"]
+        # 脱敏红线（建单即明示）：指定/默认/@ 落到备用执行者且需求含
+        # 强敏感内容 → 直接拒绝并建议改主力，不建单不派发。
+        if not body.ledger_only:
+            reason = batch4_mod.backup_block_reason(
+                f"{body.title}\n{body.body}")
+            if reason:
+                targets = []
+                if race_cfg:
+                    targets = list(race_cfg["agents"].values())
+                elif body.agent_id:
+                    targets = [body.agent_id]
+                for aid in targets:
+                    ag = db.one("SELECT * FROM agents WHERE id=?", (aid,))
+                    if ag and agent_tier(ag) == "backup":
+                        raise HTTPException(
+                            400, f"「{ag['name']}」是备用执行者：{reason}")
         if body.checklist_id is not None:
             if not db.one("SELECT id FROM checklist WHERE id=?", (body.checklist_id,)):
                 raise HTTPException(404, "checklist item not found")
@@ -3303,6 +3411,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                       f"，验收 {race_cfg['agent_names']['verify']}"
                       + ("（红线需求，先等拍板）" if approval else ""))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
+        if body.assign_mode == "auto" and batch4_mod.sensitive_hits(
+                f"{body.title}\n{body.body}"):
+            add_event(tid, "backup_excluded",
+                      "需求含敏感内容，自动认领已排除备用执行者"
+                      "（脱敏红线），只在主力里选")
         if via_channel_default:
             add_event(tid, "channel_default", f"频道默认成员：{via_channel_default}")
         task = get_task(tid)
@@ -3481,7 +3594,67 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         task = get_task(tid)
         out = pub_task(db, task, detail=True)
         out["shadow"] = shadow_info(task)
+        # 原生穿透：按执行者类型给真实入口信息，没有的不编造
+        agent_row = db.one("SELECT * FROM agents WHERE id=?",
+                           (task["agent_id"],)) if task.get("agent_id") else None
+        agent_pub = None
+        if agent_row:
+            agent_pub = {**agent_row,
+                         "config": jload(agent_row.get("config"), {})}
+        out["native"] = batch4_mod.native_entry(
+            agent_pub, tid,
+            os.environ.get("AGENT_WORKSPACE_DIR", "").strip())
+        out["agent_slot"] = (batch4_mod.agent_slot(
+            jload(agent_row.get("config"), {})) if agent_row else None)
+        out["wanted_slot"] = task_wanted_slot(task)
+        # 交接包：本任务被转交生成的包，或本任务续跑引用的包
+        pack_files = batch4_mod.list_handoff_files(data_dir, tid)
+        pack_path = f"data/handoffs/task-{tid}/" if pack_files else None
+        if not pack_files and task.get("handoff_path"):
+            m = _re_mod.search(r"task-(\d+)", str(task["handoff_path"]))
+            if m:
+                pack_files = batch4_mod.list_handoff_files(
+                    data_dir, int(m.group(1)))
+                pack_path = task["handoff_path"] if pack_files else None
+        out["handoff"] = ({"path": pack_path, "files": pack_files}
+                          if pack_files else None)
+        # 审阅 diff：有上一快照才给文件差异摘要
+        out["diff_summary"] = None
+        if out["shadow"].get("available"):
+            snaps = shadow_mod.list_snapshots(
+                data_dir, out["shadow"]["target_task_id"])
+            out["diff_summary"] = batch4_mod.snapshot_diff_summary(
+                data_dir, out["shadow"]["target_task_id"], snaps)
         return out
+
+    @app.get("/api/tasks/{tid}/handoff",
+             dependencies=[Depends(require_overview_auth)])
+    def task_handoff(tid: int):
+        task = get_task(tid)
+        files = batch4_mod.list_handoff_files(data_dir, tid)
+        src_id = tid
+        if not files and task.get("handoff_path"):
+            m = _re_mod.search(r"task-(\d+)", str(task["handoff_path"]))
+            if m:
+                src_id = int(m.group(1))
+                files = batch4_mod.list_handoff_files(data_dir, src_id)
+        return {"task_id": tid, "source_task_id": src_id,
+                "path": f"data/handoffs/task-{src_id}/" if files else None,
+                "files": files}
+
+    @app.get("/api/tasks/{tid}/handoff/files/{rel:path}",
+             dependencies=[Depends(require_overview_auth)])
+    def task_handoff_file(tid: int, rel: str):
+        task = get_task(tid)
+        f = batch4_mod.handoff_file_path(data_dir, tid, rel)
+        if f is None and task.get("handoff_path"):
+            m = _re_mod.search(r"task-(\d+)", str(task["handoff_path"]))
+            if m:
+                f = batch4_mod.handoff_file_path(
+                    data_dir, int(m.group(1)), rel)
+        if f is None:
+            raise HTTPException(404, "交接包文件不存在")
+        return FileResponse(f, filename=f.name)
 
     # ---------- Shadow 快照接口 ----------
     def _shadow_target(tid: int) -> tuple[dict, dict]:
@@ -3572,9 +3745,29 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                                      "要换阵容请取消后新建 Race")
         if task["status"] in ("done", "cancelled", "pending_approval", "superseded"):
             raise HTTPException(409, f"cannot reroute task in status {task['status']}")
-        add_event(tid, "reroute", f"总领导改派{('给 agent ' + str(body.agent_id)) if body.agent_id else ''}")
+        # 粘性会话：不指定改派对象默认仍锁原执行者（不可用才自动认领）
+        target_id = body.agent_id
+        sticky_note = ""
+        if target_id is None and task.get("agent_id"):
+            orig = db.one("SELECT * FROM agents WHERE id=?",
+                          (task["agent_id"],))
+            if orig and orig["enabled"] and orig["health"] not in (
+                    "offline", "unhealthy"):
+                target_id = orig["id"]
+                sticky_note = f"（粘性会话，默认原执行者 {orig['name']}）"
+        if target_id:
+            ag = db.one("SELECT * FROM agents WHERE id=?", (target_id,))
+            if ag and agent_tier(ag) == "backup":
+                reason = batch4_mod.backup_block_reason(
+                    f"{task['title']}\n{task.get('body') or ''}")
+                if reason:
+                    raise HTTPException(
+                        400, f"「{ag['name']}」是备用执行者：{reason}")
+        add_event(tid, "reroute",
+                  f"总领导改派{('给 agent ' + str(target_id)) if target_id else '（自动认领）'}"
+                  + sticky_note)
         set_task(tid, status="queued", result=None, error=None, finished_at=None)
-        return pub_task(db, dispatch(get_task(tid), bg, force_agent_id=body.agent_id))
+        return pub_task(db, dispatch(get_task(tid), bg, force_agent_id=target_id))
 
     @app.post("/api/tasks/{tid}/cancel", dependencies=[Depends(require_overview_auth)])
     def cancel_task(tid: int):
@@ -3687,6 +3880,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     @app.post("/api/tasks/{tid}/switch", dependencies=[Depends(require_overview_auth)])
     def switch_task(tid: int, body: SwitchIn, bg: BackgroundTasks):
+        """粘性会话 + 标准交接包：不传 agent_id 默认锁原执行者续跑
+        （原执行者不可用才报错要求另选）；传了就是换人。两种都生成
+        data/handoffs/task-<原id>/ 交接包，续跑需求引用包路径，
+        下一棒读包续跑；原卡冻结 superseded 防重复执行。"""
         task = get_task(tid)
         if race_config(task):
             raise HTTPException(409, "Race 任务不能换执行者续跑（会打断对抗编排）；"
@@ -3694,16 +3891,49 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if task["status"] not in SWITCHABLE:
             raise HTTPException(409, f"任务状态 {task['status']} 不能换执行者"
                                      "（只支持在办/阻塞任务）")
-        agent = db.one("SELECT * FROM agents WHERE id=?", (body.agent_id,))
+        sticky = body.agent_id is None or body.agent_id == task["agent_id"]
+        target_id = body.agent_id if body.agent_id is not None \
+            else task["agent_id"]
+        if not target_id:
+            raise HTTPException(400, "原任务未指派执行者，请选一位续跑执行者")
+        agent = db.one("SELECT * FROM agents WHERE id=?", (target_id,))
         if not agent:
             raise HTTPException(404, "新执行者不存在")
         if not agent["enabled"]:
-            raise HTTPException(400, f"「{agent['name']}」未启用，先启用再换")
-        if task["agent_id"] == body.agent_id:
-            raise HTTPException(400, "新执行者与原执行者相同，无需换")
+            raise HTTPException(
+                400, f"「{agent['name']}」未启用"
+                     + ("（原执行者不可用，请另选执行者续跑）" if sticky
+                        else "，先启用再换"))
         old_agent = db.one("SELECT name FROM agents WHERE id=?",
                            (task["agent_id"],)) if task["agent_id"] else None
         handover = build_handover(task, body.note)
+        if agent_tier(agent) == "backup":
+            reason = batch4_mod.backup_block_reason(handover)
+            if reason:
+                raise HTTPException(
+                    400, f"「{agent['name']}」是备用执行者：{reason}")
+        # 标准交接包落盘（包内脱敏、无凭据），续跑需求引用包路径
+        type_name = None
+        if task.get("type_id"):
+            trow = db.one("SELECT name FROM task_types WHERE id=?",
+                          (task["type_id"],))
+            type_name = trow["name"] if trow else None
+        pack_task = {**task,
+                     "attachments_list": jload(task.get("attachments"), []),
+                     "artifacts_list": jload(task.get("artifacts"), [])}
+        pack = batch4_mod.write_handoff(
+            data_dir, pack_task,
+            old_agent["name"] if old_agent else None, agent["name"],
+            note=body.note, type_name=type_name,
+            events=db.q("SELECT kind,detail,created_at FROM task_events"
+                        " WHERE task_id=? ORDER BY id", (tid,)),
+            steers=db.q("SELECT content,state FROM task_steers"
+                        " WHERE task_id=? ORDER BY id", (tid,)),
+            created_at=now_iso())
+        handover += (f"\n\n【交接包】标准交接包在 `{pack['path']}`"
+                     "（工作台 data 目录下：task.json + context.md + "
+                     "handoff.md + inputs/ + artifacts/），"
+                     "先读 context.md 核对已完成部分再续跑。")
         # 红线未批过的原卡续跑仍要审批，不借换人绕过；已批/非红线直接派发
         approved = bool(db.one("SELECT id FROM task_events WHERE task_id=?"
                                " AND kind='approved'", (tid,)))
@@ -3713,16 +3943,21 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         new_id = db.x(
             "INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,"
             "status,agent_id,needs_approval,attachments,auto_accept,skill_ids,"
-            "type_id,created_at,updated_at) VALUES(?,?,?,?,?,'mention',?,?,?,?,?,?,?,?,?)",
+            "type_id,handoff_path,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,'mention',?,?,?,?,?,?,?,?,?,?)",
             (task["channel_id"], title, handover, task["tags"], task["priority"],
-             "pending_approval" if need_approval else "queued", body.agent_id,
+             "pending_approval" if need_approval else "queued", target_id,
              int(need_approval), task.get("attachments") or "[]",
              task.get("auto_accept") or 0, task.get("skill_ids") or "[]",
-             task.get("type_id"), now_iso(), now_iso()))
+             task.get("type_id"), pack["path"], now_iso(), now_iso()))
         add_event(new_id, "handover_from",
-                  f"由任务 #{tid} 换执行者续跑"
-                  f"（{old_agent['name'] if old_agent else '未指派'} → {agent['name']}），"
-                  "交接上下文已拼入需求")
+                  f"由任务 #{tid} "
+                  + ("粘性会话原执行者续跑" if sticky else "换执行者续跑")
+                  + f"（{old_agent['name'] if old_agent else '未指派'}"
+                    f" → {agent['name']}），交接包 {pack['path']}")
+        add_event(tid, "handoff_pack",
+                  f"已生成标准交接包 {pack['path']}"
+                  f"（{len(pack['files'])} 个文件）")
         # 原卡冻结为已转交：原执行者还在跑也以此为准，迟到回调不再覆盖
         was_running = task["status"] in ("claimed", "running", "awaiting_pmo")
         add_event(tid, "superseded",
@@ -3733,19 +3968,22 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                  error=f"已转交续跑任务 #{new_id}（{agent['name']}）"
                        + ("；原执行已取消（superseded），防重复执行" if was_running else ""))
         add_message(task["channel_id"], "system", None, "系统",
-                    f"任务「{task['title']}」已换执行者续跑："
-                    f"{old_agent['name'] if old_agent else '未指派'} → {agent['name']}"
-                    f"（新任务 #{new_id}），原卡 #{tid} 已标记转交。")
+                    f"任务「{task['title']}」"
+                    + ("粘性会话原执行者续跑" if sticky else "已换执行者续跑")
+                    + f"：{old_agent['name'] if old_agent else '未指派'}"
+                      f" → {agent['name']}（新任务 #{new_id}），"
+                      f"交接包 {pack['path']}，原卡 #{tid} 已标记转交。")
         if need_approval:
             add_event(new_id, "approval_requested", "红线任务换人续跑，仍需审批")
             publish("approval.requested", pub_task(db, get_task(new_id)))
             new_task = pub_task(db, get_task(new_id))
         else:
             new_task = pub_task(db, dispatch(get_task(new_id), bg))
-        return {"ok": True, "task": new_task,
+        return {"ok": True, "task": new_task, "sticky": sticky,
                 "superseded_task_id": tid, "new_task_id": new_id,
+                "handoff": pack,
                 "note": f"原任务 #{tid} 已标记已转交，新任务 #{new_id} "
-                        f"由 {agent['name']} 续跑"
+                        f"由 {agent['name']} 续跑，交接包 {pack['path']}"
                         + ("（红线未批，先进等你拍板）" if need_approval else "")}
 
     @app.delete("/api/tasks/{tid}", dependencies=[Depends(require_auth)])
@@ -3783,6 +4021,113 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             set_task(tid, status="queued", result=None, error=body.opinion)
             return pub_task(db, dispatch(get_task(tid), bg))
         raise HTTPException(400, "action must be accept|return")
+
+    @app.post("/api/tasks/{tid}/artifact-review",
+              dependencies=[Depends(require_overview_auth)])
+    def artifact_review(tid: int, body: ArtifactReviewIn,
+                        bg: BackgroundTasks):
+        """制品审阅区三操作：confirm 确认交付（标 reviewed）/
+        return 打回重做（带意见建重做任务派原执行者）/
+        peer 转交评审（选执行者建评审任务）。原卡历史不删。"""
+        task = get_task(tid)
+        if task["status"] not in ("done", "review"):
+            raise HTTPException(
+                409, f"任务状态 {task['status']} 不能审阅（只支持已交付/待验收）")
+        opinion = (body.opinion or "").strip()
+        if body.action == "confirm":
+            add_event(tid, "reviewed", opinion or "确认交付")
+            fields = {"reviewed_at": now_iso()}
+            if task["status"] == "review":
+                fields.update(status="done", finished_at=now_iso())
+            r = set_task(tid, **fields)
+            add_message(task["channel_id"], "leader", None, "总领导",
+                        f"✅ 确认交付「{task['title']}」"
+                        + (f"：{opinion}" if opinion else ""))
+            return {"ok": True, "action": "confirm",
+                    "task": pub_task(db, r),
+                    "note": f"任务 #{tid} 已确认交付"}
+        if body.action not in ("return", "peer"):
+            raise HTTPException(400, "action 只能是 confirm|return|peer")
+        if body.action == "return":
+            if not opinion:
+                raise HTTPException(400, "打回重做请写明意见")
+            target_id = task.get("agent_id")
+            target = db.one("SELECT * FROM agents WHERE id=?",
+                            (target_id,)) if target_id else None
+            if target and not target["enabled"]:
+                target, target_id = None, None  # 原执行者不可用→自动认领
+            title = task["title"] + "（重做）"
+            new_body = (
+                f"【打回重做】原任务 #{tid}「{task['title']}」审阅未通过，"
+                "请按意见重做，不要只改表面。\n\n【审阅意见】\n" + opinion
+                + "\n\n【原需求】\n" + (task["body"] or task["title"])
+                + "\n\n【上一版结果（供对照，避免重蹈）】\n"
+                + str(task.get("result") or "（无）")[:4000])
+            # 红线未批过的原卡重做仍要审批
+            approved = bool(db.one(
+                "SELECT id FROM task_events WHERE task_id=?"
+                " AND kind='approved'", (tid,)))
+            need_approval = bool(task["needs_approval"]) and not approved
+        else:  # peer
+            if not body.agent_id:
+                raise HTTPException(400, "转交评审请选评审执行者")
+            target_id = body.agent_id
+            target = db.one("SELECT * FROM agents WHERE id=?", (target_id,))
+            if not target:
+                raise HTTPException(404, "评审执行者不存在")
+            if not target["enabled"]:
+                raise HTTPException(400, f"「{target['name']}」未启用")
+            arts = jload(task.get("artifacts"), [])
+            art_lines = "\n".join(
+                f"- {a.get('name') or '产物'}：{a.get('url') or a}"
+                if isinstance(a, dict) else f"- {a}" for a in arts)
+            title = "评审：" + task["title"]
+            new_body = (
+                f"【转交评审】请独立评审任务 #{tid}「{task['title']}」"
+                "的交付物，只评审不重做：指出问题、风险与是否可交付，"
+                "给出明确结论（通过/打回+理由）。\n\n【原需求】\n"
+                + (task["body"] or task["title"])
+                + "\n\n【交付结果】\n"
+                + str(task.get("result") or "（无结果文本）")[:6000]
+                + ("\n\n【产物】\n" + art_lines if art_lines else "")
+                + ("\n\n【附带意见】\n" + opinion if opinion else ""))
+            need_approval = False  # 只评审不执行，不触发红线执行审批
+        if target and agent_tier(target) == "backup":
+            reason = batch4_mod.backup_block_reason(new_body)
+            if reason:
+                raise HTTPException(
+                    400, f"「{target['name']}」是备用执行者：{reason}")
+        new_id = db.x(
+            "INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,"
+            "status,agent_id,needs_approval,attachments,auto_accept,skill_ids,"
+            "type_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task["channel_id"], title[:120], new_body, task["tags"],
+             task["priority"], "mention" if target_id else "auto",
+             "pending_approval" if need_approval else "queued", target_id,
+             int(need_approval), task.get("attachments") or "[]",
+             1, task.get("skill_ids") or "[]", task.get("type_id"),
+             now_iso(), now_iso()))
+        kind = "review_return_new" if body.action == "return" else "review_peer_new"
+        add_event(tid, kind,
+                  f"{'打回重做' if body.action == 'return' else '转交评审'}"
+                  f"新任务 #{new_id}"
+                  + (f"（{target['name']}）" if target else "（自动认领）")
+                  + (f"：{opinion[:300]}" if opinion else ""))
+        add_event(new_id, "handover_from",
+                  f"由任务 #{tid} 审阅"
+                  f"{'打回重做' if body.action == 'return' else '转交评审'}")
+        if need_approval:
+            add_event(new_id, "approval_requested", "红线任务重做，仍需审批")
+            new_task = pub_task(db, get_task(new_id))
+        else:
+            new_task = pub_task(db, dispatch(get_task(new_id), bg))
+        return {"ok": True, "action": body.action, "task": new_task,
+                "new_task_id": new_id,
+                "note": (f"已打回重做：新任务 #{new_id}"
+                         + (f" 派原执行者 {target['name']}" if target
+                            else "（原执行者不可用，自动认领）")
+                         if body.action == "return" else
+                         f"已转交评审：新任务 #{new_id} 派 {target['name']}")}
 
     # ---------- agent callbacks ----------
     def agent_task(agent: dict, tid: int) -> dict:
@@ -4030,6 +4375,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     ("failed", "cancelled", "superseded", "blocked") else None,
                     "has_detail": bool(t["body"] or t["result"] or t["error"]),
                     "race": t.get("race"),
+                    "reviewed_at": t.get("reviewed_at"),
                     "artifacts": []}
         in_progress = [brief(r) for r in db.q(
             "SELECT * FROM tasks WHERE status IN"
@@ -4069,6 +4415,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             a = pub_agent(db, r, quota_data)
             agents_health.append({k: a[k] for k in
                                   ("id", "name", "adapter", "enabled", "tier",
+                                   "slot", "slot_label",
                                    "presence", "presence_label",
                                    "heartbeat_age_seconds", "quota",
                                    "last_failure", "running", "awaiting")})
@@ -4512,8 +4859,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     "text": text.strip()[:200]}
         return None
 
-    @app.get("/api/video-quota", dependencies=[Depends(require_auth)])
-    async def video_quota():
+    async def fetch_video_quota() -> dict:
         cfg = _video_quota_cfg()
         marker = _quota_exhausted_marker()
         base = {"configured": bool(cfg["quota_url"]), "source": cfg["source"],
@@ -4542,6 +4888,55 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         base["total"] = len(accounts)
         base["available"] = sum(1 for a in accounts if not a["cooling"])
         return base
+
+    @app.get("/api/video-quota", dependencies=[Depends(require_auth)])
+    async def video_quota():
+        return await fetch_video_quota()
+
+    @app.get("/api/quota-board",
+             dependencies=[Depends(require_overview_auth)])
+    async def quota_board():
+        """额度大盘（与健康诊断合并一区）：各执行者水位/在线/最近失败、
+        工人额度池、视频账号池冷却倒计时、今日成功率与报错分布。
+        无数据源的项不给（None/空），前端不显示、不编造。"""
+        quota_data = load_worker_quota()
+        agent_rows = db.q("SELECT * FROM agents ORDER BY id")
+        stats = compute_agent_stats(
+            agent_rows,
+            db.q("SELECT id,agent_id,status,finished_at,updated_at FROM tasks"),
+            quota_data)
+        stat_by_id = {r["agent_id"]: r for r in stats["agents"]}
+        agents = []
+        for r in agent_rows:
+            a = pub_agent(db, r, quota_data)
+            st = stat_by_id.get(r["id"], {})
+            agents.append({
+                "id": a["id"], "name": a["name"], "adapter": a["adapter"],
+                "enabled": a["enabled"], "tier": a["tier"],
+                "slot": a["slot"], "slot_label": a["slot_label"],
+                "presence": a["presence"],
+                "presence_label": a["presence_label"],
+                "heartbeat_age_seconds": a["heartbeat_age_seconds"],
+                "quota": a["quota"], "last_failure": a["last_failure"],
+                "running": a["running"], "awaiting": a["awaiting"],
+                "today_done": st.get("today_done"),
+                "success_rate": st.get("success_rate")})
+        vq = await fetch_video_quota()
+        video = None
+        if vq.get("configured"):
+            video = {"available": vq["available"], "total": vq["total"],
+                     "accounts": vq["accounts"], "error": vq["error"],
+                     "quota_exhausted": vq["quota_exhausted"],
+                     "note": vq["note"], "fetched_at": vq["fetched_at"]}
+        today = batch4_mod.today_task_stats(
+            db.q("SELECT status,error,finished_at,updated_at FROM tasks"),
+            datetime.now(workbench_tz()), workbench_tz())
+        return {"ok": True, "generated_at": now_iso(), "agents": agents,
+                "worker_quota": {
+                    "workers": quota_entries(quota_data),
+                    "updated_at": (quota_data or {}).get("updated_at")
+                    if isinstance(quota_data, dict) else None},
+                "video": video, "today": today}
 
     @app.put("/api/settings/video-quota", dependencies=[Depends(require_auth)])
     def put_video_quota(body: VideoQuotaSettingsIn):

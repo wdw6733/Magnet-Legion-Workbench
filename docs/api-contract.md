@@ -81,3 +81,27 @@ agent.updated、approval.requested。data 为对应对象 JSON。
 ## 系统
 - `GET /api/health` → {ok,version,agents_online,tasks_running}
 - `GET /api/stats` → {today_done,running,queued,pending_approval,agents:[...]}
+
+## 第四批：分槽 / 交接包 / 审阅 / 穿透 / 大盘 / 脱敏红线
+- 成员 `config.slot`：`video|code|writing|flex`（默认 flex）。
+  `PATCH /api/agents/{id}/slot` {slot} 改槽位；积木标注槽位，
+  任务类型→槽位映射（视频→video、代码开发→code、文章/自媒体→writing、
+  其余 flex），派单推荐与自动认领优先对应槽位。
+- 粘性会话：`POST /api/tasks/{id}/switch` 不传 agent_id 默认锁原执行者
+  续跑；换人/续跑都生成标准交接包 `data/handoffs/task-<原id>/`
+  （task.json+context.md+handoff.md+inputs/+artifacts/，包内脱敏无凭据），
+  续跑需求引用包路径。`GET /api/tasks/{id}/handoff` 文件列表，
+  `GET /api/tasks/{id}/handoff/files/{path}` 下载（防穿越）。
+  `reroute` 不指定对象同样默认原执行者。
+- 制品审阅：`POST /api/tasks/{id}/artifact-review`
+  {action:"confirm"|"return"|"peer", opinion?, agent_id?}；
+  confirm 标 reviewed_at，return 带意见建重做任务派原执行者，
+  peer 选执行者建评审任务。详情含 `diff_summary`（有上一快照才给）。
+- 原生穿透：任务详情 `native` 按执行者类型给真实入口信息
+  （容器工作目录可复制/互联工人名/模型渠道），无深链不编造。
+- 额度大盘：`GET /api/quota-board` 合并健康诊断——执行者水位/槽位/
+  最近失败、工人额度池、视频账号池冷却倒计时、今日成功率与报错分布；
+  无数据源的项为 null/空，前端不显示。
+- 脱敏红线：需求含强敏感（私钥头/密钥样式/凭据赋值/私有路径/
+  核心代码标记）禁止派备用执行者（建单/换人/改派/审阅转派均拦截并
+  明示原因，自动认领排除备用）；弱密钥样式走备用前自动打码。
