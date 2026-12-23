@@ -28,7 +28,26 @@ type Item = {
   duration_seconds?: number | null; duration_basis?: string | null;
   duration_final?: boolean; usage?: Record<string, number> | null;
   has_detail?: boolean;
+  race?: RaceInfo | null;
   artifacts: { type?: string; url?: string }[];
+};
+
+type RaceStage = {
+  stage: string; stage_label: string; task_id: number;
+  agent_name: string | null; status: string;
+  result: string | null; error: string | null;
+};
+
+type RaceInfo = {
+  enabled: boolean; stage: string; stage_label: string;
+  failed_stage?: string | null; verdict?: string | null;
+  stages?: RaceStage[];
+  mechanical?: { ok: boolean; detail: string } | null;
+};
+
+type Snapshot = {
+  id: string; created_at: string; label: string;
+  files: number; bytes: number;
 };
 
 type Steer = {
@@ -43,6 +62,9 @@ type TaskDetail = {
   events?: { id: number; kind: string; detail: string; created_at: string }[];
   duration_seconds?: number | null; duration_basis?: string | null;
   duration_final?: boolean; usage?: Record<string, number> | null;
+  race?: RaceInfo | null;
+  shadow?: { available: boolean; reason: string | null;
+             target_task_id?: number; keep?: number } | null;
   artifacts: { type?: string; url?: string }[];
 };
 
@@ -128,6 +150,18 @@ function fmtQuota(q: Agent["quota"]): string {
   return parts.join(" · ");
 }
 
+// 额度数值全为 0 视为余额不足（默认阵容避开）；无数据不猜
+function quotaExhausted(q: Agent["quota"]): boolean {
+  if (q == null) return false;
+  if (typeof q === "number") return q <= 0;
+  if (typeof q === "string") return false;
+  const nums = Object.values(q).filter(
+    (v): v is number => typeof v === "number");
+  return nums.length > 0 && nums.every((v) => v <= 0);
+}
+
+const MEDIA_ADAPTERS = ["openai_video", "openai_image", "code_render"];
+
 const DOT_CLASS: Record<string, string> = {
   done: "dot-done", running: "dot-running", claimed: "dot-running",
   queued: "dot-queued", awaiting_pmo: "dot-wait", pending_approval: "dot-wait",
@@ -148,11 +182,14 @@ function Row({ item, onDecide, agents, onChanged }: {
   const [detailErr, setDetailErr] = useState("");
   const [steerText, setSteerText] = useState("");
   const [switchId, setSwitchId] = useState<number | null>(null);
+  const [snaps, setSnaps] = useState<Snapshot[] | null>(null);
+  const [snapErr, setSnapErr] = useState("");
   const [busy, setBusy] = useState(false);
   const when = item.finished_at || item.updated_at || item.created_at;
   const actionable = item.id != null && ACTIONABLE.includes(item.status);
   const expandable = Boolean(item.has_detail || item.body || item.result
-    || item.error || actionable || item.status === "pending_approval");
+    || item.error || actionable || item.status === "pending_approval"
+    || item.race || item.type_name === "代码开发");
   const body = detail?.body ?? item.body;
   const result = detail?.result ?? item.result;
   const error = detail?.error ?? item.error;
@@ -161,8 +198,47 @@ function Row({ item, onDecide, agents, onChanged }: {
   const loadDetail = () => {
     if (item.id == null) return;
     api<TaskDetail>(`/api/tasks/${item.id}`)
-      .then(setDetail)
+      .then((d) => {
+        setDetail(d);
+        if (d.shadow?.available) {
+          api<{ snapshots: Snapshot[] }>(`/api/tasks/${item.id}/snapshots`)
+            .then((r) => setSnaps(r.snapshots))
+            .catch((e) => setSnapErr(
+              `快照列表加载失败：${e instanceof Error ? e.message : String(e)}`));
+        }
+      })
       .catch((e) => setDetailErr(`详情加载失败：${e instanceof Error ? e.message : String(e)}`));
+  };
+  const doSnapshot = async () => {
+    if (item.id == null) return;
+    setBusy(true);
+    try {
+      const r = await api<{ snapshots: Snapshot[] }>(
+        `/api/tasks/${item.id}/snapshots`,
+        { method: "POST", body: JSON.stringify({ label: "手动快照" }) });
+      setSnaps(r.snapshots);
+      onChanged?.(`任务 #${item.id} 已快照工作区`);
+    } catch (e) {
+      onChanged?.(`快照失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally { setBusy(false); }
+  };
+  const doRollback = async (snap: Snapshot) => {
+    if (item.id == null) return;
+    if (!window.confirm(
+      `回滚任务 #${item.id} 的工作区到快照「${snap.label}」`
+      + `（${fmtTime(snap.created_at)}，${snap.files} 个文件）？`
+      + "只恢复该任务目录；回滚前会自动再快照当前状态，可再滚回来。")) return;
+    setBusy(true);
+    try {
+      const r = await api<{ snapshots: Snapshot[] }>(
+        `/api/tasks/${item.id}/snapshots/${snap.id}/rollback`,
+        { method: "POST", body: "{}" });
+      setSnaps(r.snapshots);
+      onChanged?.(`任务 #${item.id} 工作区已回滚到「${snap.label}」`);
+      loadDetail();
+    } catch (e) {
+      onChanged?.(`回滚失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally { setBusy(false); }
   };
   const toggle = () => {
     const next = !open;
@@ -212,6 +288,9 @@ function Row({ item, onDecide, agents, onChanged }: {
         <span className="row-title">
           {item.id != null ? `#${item.id} ` : ""}{item.title}
         </span>
+        {item.race && (
+          <span className="race-badge">⚔️ Race · {item.race.stage_label}</span>
+        )}
         {item.agent_name && <span className="row-agent">{item.agent_name}</span>}
         {item.waiting_seconds != null && (
           <span className={`row-time${item.waiting_overdue ? " warn" : ""}`}>
@@ -273,6 +352,68 @@ function Row({ item, onDecide, agents, onChanged }: {
                   <a key={i} href={a.url} target="_blank" rel="noreferrer">成果{i + 1}</a>
                 ) : null,
               )}
+            </div>
+          )}
+          {detail?.race?.stages && detail.race.stages.length > 0 && (
+            <div className="race-stages">
+              <div className="detail-label">
+                ⚔️ Race 对抗流程（{detail.race.stage_label}
+                {detail.race.verdict === "pass" ? " · 验收通过" : ""}
+                {detail.race.verdict === "fail" ? " · 验收不通过" : ""}）
+                {detail.race.mechanical && (
+                  <> · 机械检查{detail.race.mechanical.ok ? "✅" : "❌"}
+                    {detail.race.mechanical.detail}</>
+                )}
+              </div>
+              {detail.race.stages.map((st) => (
+                <details key={st.stage} className="race-stage">
+                  <summary>
+                    <span className={`badge st-${st.status}`}>
+                      {STATUS_LABEL[st.status] || st.status}
+                    </span>
+                    {st.stage_label}
+                    {st.agent_name && <span className="row-agent">{st.agent_name}</span>}
+                    <span className="steer-note">子任务 #{st.task_id}</span>
+                  </summary>
+                  {st.error && <div className="err">{st.error}</div>}
+                  {st.result && <div className="detail">{st.result}</div>}
+                  {!st.result && !st.error && (
+                    <div className="detail">（暂无结果）</div>
+                  )}
+                </details>
+              ))}
+            </div>
+          )}
+          {detail?.shadow?.available && (
+            <div className="shadow-box">
+              <div className="detail-label">
+                📸 工作区快照（task-{detail.shadow.target_task_id}，
+                每轮执行前自动快照，保留最近 {detail.shadow.keep ?? 5} 个；
+                回滚只恢复该目录）
+              </div>
+              {snapErr && <div className="err">{snapErr}</div>}
+              {snaps === null && !snapErr && (
+                <div className="detail">加载快照中…</div>
+              )}
+              {snaps !== null && snaps.length === 0 && (
+                <div className="detail">暂无快照（容器智能体执行前会自动建）</div>
+              )}
+              {(snaps || []).map((snap) => (
+                <div key={snap.id} className="snap-item">
+                  <span className="snap-label">{snap.label}</span>
+                  <span className="steer-note">
+                    {fmtTime(snap.created_at)} · {snap.files} 文件
+                  </span>
+                  <button className="btn-small" disabled={busy}
+                    onClick={() => void doRollback(snap)}>
+                    ↩ 回滚到此
+                  </button>
+                </div>
+              ))}
+              <button className="btn-small" disabled={busy}
+                onClick={() => void doSnapshot()}>
+                📸 立即快照
+              </button>
             </div>
           )}
           {detail?.steers && detail.steers.length > 0 && (
@@ -416,6 +557,11 @@ export default function App() {
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState("");
   const [showConfig, setShowConfig] = useState(false);
+  const [raceOn, setRaceOn] = useState(false);
+  const [raceA, setRaceA] = useState<number | null>(null);
+  const [raceB, setRaceB] = useState<number | null>(null);
+  const [raceSynth, setRaceSynth] = useState<number | null>(null);
+  const [raceVerify, setRaceVerify] = useState<number | null>(null);
   const [showBackup, setShowBackup] = useState(false);
   const [newTypeName, setNewTypeName] = useState("");
   const [newTypeIcon, setNewTypeIcon] = useState("🧩");
@@ -473,6 +619,27 @@ export default function App() {
     if (!agentTouched) setAgentId(curType?.default_agent_id ?? null);
   }, [curType, agentTouched]);
 
+  const isCodeType = curType?.name === "代码开发";
+  // Race 可选执行者：启用且非媒体类；默认阵容从主力里挑，
+  // 避开备用与余额不足/离线
+  const raceOptions = useMemo(
+    () => enabledAgents.filter((a) => !MEDIA_ADAPTERS.includes(a.adapter)),
+    [enabledAgents]);
+  useEffect(() => {
+    if (!isCodeType) { setRaceOn(false); return; }
+    const main = raceOptions.filter(
+      (a) => a.tier !== "backup" && !quotaExhausted(a.quota)
+        && a.presence !== "offline" && a.presence !== "disabled");
+    const pool = main.length >= 2 ? main : raceOptions;
+    const container = raceOptions.find((a) => a.adapter === "container_agent");
+    setRaceA((prev) => prev ?? pool[0]?.id ?? null);
+    setRaceB((prev) => prev ?? pool.find((a) => a.id !== pool[0]?.id)?.id ?? null);
+    setRaceSynth((prev) => prev ?? container?.id ?? pool[0]?.id ?? null);
+    setRaceVerify((prev) => prev
+      ?? pool.find((a) => a.id !== (container?.id ?? pool[0]?.id))?.id
+      ?? pool[0]?.id ?? null);
+  }, [isCodeType, raceOptions]);
+
   const pickType = (id: number) => {
     setTypeId(id);
     setAgentTouched(false);
@@ -491,8 +658,12 @@ export default function App() {
           method: "POST",
           body: JSON.stringify({
             type_id: curType.id, title, body: text,
-            assign_mode: agentId ? "mention" : "auto",
-            agent_id: agentId, auto_accept: true,
+            assign_mode: raceOn ? "auto" : agentId ? "mention" : "auto",
+            agent_id: raceOn ? null : agentId, auto_accept: true,
+            race: raceOn,
+            race_agent_ids: raceOn ? [raceA, raceB] : [],
+            race_synth_agent_id: raceOn ? raceSynth : null,
+            race_verify_agent_id: raceOn ? raceVerify : null,
           }),
         },
       );
@@ -500,7 +671,9 @@ export default function App() {
       flash(
         task.status === "pending_approval"
           ? `任务 #${task.id} 命中红线，已进「等你拍板」，批准后才执行`
-          : `任务 #${task.id} 已派给 ${task.agent_name || "自动认领"}，在下方看进度`,
+          : raceOn
+            ? `⚔️ Race 任务 #${task.id} 已开始双方案对抗，在下方展开看各阶段`
+            : `任务 #${task.id} 已派给 ${task.agent_name || "自动认领"}，在下方看进度`,
       );
       void load();
     } catch (e) {
@@ -685,6 +858,43 @@ export default function App() {
           <div className="step-title">
             <span className="step-no">3</span> 需求写清楚
           </div>
+          {isCodeType && (
+            <div className="race-box">
+              <label className="race-toggle">
+                <input type="checkbox" checked={raceOn}
+                  onChange={(e) => setRaceOn(e.target.checked)} />
+                ⚔️ Race 对抗模式
+                <span className="step-hint">
+                  双方案 → 互挑错 → 合成 → 独立验收（重要代码任务手动开，
+                  默认关；约 4 倍消耗）
+                </span>
+              </label>
+              {raceOn && (
+                <div className="race-grid">
+                  {([
+                    ["方案 A", raceA, setRaceA],
+                    ["方案 B", raceB, setRaceB],
+                    ["合成", raceSynth, setRaceSynth],
+                    ["验收", raceVerify, setRaceVerify],
+                  ] as const).map(([label, val, setter]) => (
+                    <label key={label} className="race-field">
+                      <span>{label}</span>
+                      <select value={val ?? 0}
+                        onChange={(e) => setter(Number(e.target.value) || null)}>
+                        {raceOptions.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}
+                            {a.tier === "backup" ? "（备用）" : ""}
+                            {quotaExhausted(a.quota) ? "（余额不足）" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <textarea className="need" rows={3}
             placeholder="比如：给乡野异闻录 EP09 写一版 60 秒口播文案，3 秒钩子，落点人心…"
             value={need} onChange={(e) => setNeed(e.target.value)} />

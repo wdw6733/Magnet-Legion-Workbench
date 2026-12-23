@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
 from .durable import DurableStore
+from . import shadow as shadow_mod
 
 logger = logging.getLogger(__name__)
 
@@ -1146,6 +1147,23 @@ def pub_task_type(db: DB, r: dict) -> dict:
             "enabled": bool(r.get("enabled", 1))}
 
 
+RACE_STAGE_LABELS = {
+    "plan_a": "方案 A", "plan_b": "方案 B",
+    "critique_a": "A 挑 B 的错", "critique_b": "B 挑 A 的错",
+    "synth": "合成", "verify": "独立验收",
+}
+RACE_PHASE_LABELS = {
+    "plan": "双方案", "critique": "互挑错", "synth": "合成",
+    "verify": "独立验收", "done": "已完成", "failed": "已停在失败阶段",
+    "pending": "待批准",
+}
+
+
+def race_config(r: dict) -> dict:
+    cfg = jload(r.get("race"), {})
+    return cfg if isinstance(cfg, dict) and cfg.get("enabled") else {}
+
+
 def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     agent_name = None
     if r.get("agent_id"):
@@ -1167,6 +1185,14 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
          "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), []),
          "risk_note": risk_note(r["title"], r["body"], bool(r["needs_approval"]))
          if (r["needs_approval"] or r["status"] == "pending_approval") else None}
+    _race = race_config(r)
+    t["race"] = ({"enabled": True, "stage": _race.get("stage") or "pending",
+                  "stage_label": RACE_PHASE_LABELS.get(
+                      _race.get("stage") or "pending", _race.get("stage")),
+                  "failed_stage": _race.get("failed_stage"),
+                  "verdict": _race.get("verdict")}
+                 if _race else None)
+    t["race_stage"] = r.get("race_stage")
     if r["status"] in ("awaiting_pmo", "queued", "pending_approval", "claimed"):
         ref = r.get("updated_at") if r["status"] == "awaiting_pmo" else r.get("created_at")
         t["waiting_seconds"] = _age_seconds(ref)
@@ -1199,6 +1225,24 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
             break
     t["usage"] = usage or None
     if detail:
+        if _race:
+            stages = []
+            for c in db.q("SELECT * FROM tasks WHERE parent_id=? AND race_stage IS NOT NULL"
+                          " ORDER BY id", (r["id"],)):
+                ca = db.one("SELECT name FROM agents WHERE id=?", (c["agent_id"],)) \
+                    if c.get("agent_id") else None
+                stages.append({
+                    "stage": c["race_stage"],
+                    "stage_label": RACE_STAGE_LABELS.get(c["race_stage"], c["race_stage"]),
+                    "task_id": c["id"], "agent_id": c.get("agent_id"),
+                    "agent_name": ca["name"] if ca else None,
+                    "status": c["status"], "result": c.get("result"),
+                    "error": c.get("error"),
+                    "created_at": c.get("created_at"),
+                    "finished_at": c.get("finished_at")})
+            t["race"] = {**t["race"], "agents": _race.get("agents") or {},
+                         "stages": stages,
+                         "mechanical": _race.get("mechanical")}
         t["events"] = db.q("SELECT id,kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id",
                            (r["id"],))
         t["steers"] = db.q("SELECT id,content,state,channel,note,created_at,delivered_at"
@@ -1325,6 +1369,10 @@ class TaskIn(BaseModel):
     use_channel_default: bool = True
     checklist_id: Optional[int] = None  # 清单下发防重：同清单同标题已有未结束任务则拒绝
     ledger_only: bool = False  # 台账卡：只记账不派发（聊天里已派活，PMO 回写进度/结果）
+    race: bool = False  # Race 对抗模式（仅代码开发类）：双方案→互挑错→合成→独立验收
+    race_agent_ids: list[int] = []  # 两个方案执行者 [A, B]
+    race_synth_agent_id: Optional[int] = None  # 合成执行者，缺省容器智能体
+    race_verify_agent_id: Optional[int] = None  # 验收执行者，缺省自动挑（尽量独立于合成者）
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -1348,6 +1396,9 @@ class SteerIn(BaseModel):
 class SwitchIn(BaseModel):
     agent_id: int
     note: str = ""
+
+class SnapshotIn(BaseModel):
+    label: str = ""
 
 class ReviewIn(BaseModel):
     action: str
@@ -1461,6 +1512,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("ALTER TABLE tasks ADD COLUMN checklist_id INTEGER")
     if "type_id" not in [r["name"] for r in db.q("PRAGMA table_info(tasks)")]:
         db.x("ALTER TABLE tasks ADD COLUMN type_id INTEGER")
+    task_cols = [r["name"] for r in db.q("PRAGMA table_info(tasks)")]
+    if "race" not in task_cols:
+        db.x("ALTER TABLE tasks ADD COLUMN race TEXT DEFAULT ''")
+    if "race_stage" not in task_cols:
+        db.x("ALTER TABLE tasks ADD COLUMN race_stage TEXT")
     sess_cols = [r["name"] for r in db.q("PRAGMA table_info(sessions)")]
     if "role" not in sess_cols:
         db.x("ALTER TABLE sessions ADD COLUMN role TEXT DEFAULT 'leader'")
@@ -1645,6 +1701,15 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             except Exception:
                 pass
         publish("task.updated", pub_task(db, r))
+        # Race 子任务终态 → 推进父任务编排（race_advance 定义在下方，
+        # 调用时已就绪；幂等+锁，重复触发不会重复建阶段）
+        if fields.get("status") in ("done", "review", "failed", "blocked",
+                                    "cancelled") and r.get("race_stage") \
+                and r.get("parent_id"):
+            try:
+                race_advance(r["parent_id"])
+            except Exception:
+                logger.exception("race advance failed parent=%s", r["parent_id"])
         new_status = fields.get("status")
         if new_status in NOTIFY_EVENTS and (not prev or prev["status"] != new_status):
             schedule_notify(new_status, r)
@@ -1777,7 +1842,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 try:
                     asyncio.get_running_loop().create_task(execute_task(tid))
                 except RuntimeError:
-                    pass
+                    # 同步端点/回调线程里没有事件循环：起线程跑，
+                    # 否则派发了却永远不执行（Race 阶段推进靠这个）
+                    threading.Thread(
+                        target=lambda: asyncio.run(execute_task(tid)),
+                        daemon=True, name=f"exec-{tid}").start()
 
         if force_agent_id is not None or task["assign_mode"] == "mention":
             aid = force_agent_id if force_agent_id is not None else task["agent_id"]
@@ -1827,6 +1896,287 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         r = assign(task, cands[0][1])
         schedule(r["id"])
         return r
+
+    # ---------- Shadow 快照（代码类任务工作区） ----------
+    def is_code_task(task: dict) -> bool:
+        if task.get("type_id"):
+            trow = db.one("SELECT name FROM task_types WHERE id=?",
+                          (task["type_id"],))
+            if trow:
+                return trow["name"] == "代码开发"
+        return "代码开发" in jload(task.get("tags"), [])
+
+    def shadow_info(task: dict) -> dict:
+        """详情页快照区可用性：非代码类/未配置工作区目录就不显示。"""
+        if not is_code_task(task):
+            return {"available": False, "reason": "非代码开发类任务，无工作区快照"}
+        ws_root = os.environ.get("AGENT_WORKSPACE_DIR", "").strip()
+        if not ws_root:
+            return {"available": False,
+                    "reason": "未配置容器智能体工作区目录（AGENT_WORKSPACE_DIR）"}
+        target_id = task["id"]
+        if race_config(task):
+            synth = db.one("SELECT id FROM tasks WHERE parent_id=?"
+                           " AND race_stage='synth' ORDER BY id DESC LIMIT 1",
+                           (task["id"],))
+            if synth:
+                target_id = synth["id"]
+        return {"available": True, "reason": None, "target_task_id": target_id,
+                "keep": shadow_mod.KEEP}
+
+    # ---------- Race 对抗模式编排 ----------
+    # 父任务只编排不执行；阶段子任务（parent_id+race_stage）走正常派发，
+    # 终态时 set_task 钩子调 race_advance 推进。任一阶段失败：父任务
+    # 停在失败阶段标 blocked，不假装完成。红线父任务先审批，子任务在
+    # 批准后才创建（子任务正文含原需求，不重复触发审批）。
+    race_lock = threading.Lock()
+    RACE_MEDIA_ADAPTERS = {"openai_video", "openai_image", "code_render"}
+    RACE_OK = ("done", "review")
+    RACE_BAD = ("failed", "blocked", "cancelled", "superseded")
+
+    def race_agent_or_400(aid, what: str) -> dict:
+        agent = db.one("SELECT * FROM agents WHERE id=?", (aid,)) if aid else None
+        if not agent:
+            raise HTTPException(400, f"Race {what}执行者不存在")
+        if not agent["enabled"]:
+            raise HTTPException(400, f"Race {what}执行者「{agent['name']}」未启用")
+        if agent["adapter"] in RACE_MEDIA_ADAPTERS:
+            raise HTTPException(
+                400, f"Race {what}执行者「{agent['name']}」是媒体生成类，不能出代码方案")
+        return agent
+
+    def build_race_config(body: TaskIn) -> dict:
+        ids = [int(x) for x in (body.race_agent_ids or []) if x]
+        if len(ids) != 2 or ids[0] == ids[1]:
+            raise HTTPException(400, "Race 需要选两个不同的方案执行者")
+        a = race_agent_or_400(ids[0], "方案 A ")
+        b = race_agent_or_400(ids[1], "方案 B ")
+        container = db.one("SELECT * FROM agents WHERE adapter='container_agent'"
+                           " AND enabled=1 ORDER BY id LIMIT 1")
+        if body.race_synth_agent_id:
+            synth = race_agent_or_400(body.race_synth_agent_id, "合成")
+        else:
+            synth = container or a
+        if body.race_verify_agent_id:
+            verify = race_agent_or_400(body.race_verify_agent_id, "验收")
+        else:
+            verify = next((x for x in (container, a, b)
+                           if x and x["id"] != synth["id"]), synth)
+        return {"enabled": True, "stage": "pending",
+                "agents": {"a": a["id"], "b": b["id"],
+                           "synth": synth["id"], "verify": verify["id"]},
+                "agent_names": {"a": a["name"], "b": b["name"],
+                                "synth": synth["name"],
+                                "verify": verify["name"]}}
+
+    def save_race(parent_id: int, cfg: dict) -> None:
+        db.x("UPDATE tasks SET race=?,updated_at=? WHERE id=?",
+             (json.dumps(cfg, ensure_ascii=False), now_iso(), parent_id))
+
+    def race_child(parent: dict, stage: str, agent_id: int,
+                   body_text: str, bg=None) -> dict:
+        title = f"{parent['title']} · Race {RACE_STAGE_LABELS[stage]}"
+        cid = db.x(
+            "INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,"
+            "status,agent_id,parent_id,needs_approval,attachments,auto_accept,"
+            "skill_ids,type_id,race_stage,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,'mention','queued',?,?,0,'[]',1,'[]',?,?,?,?)",
+            (parent["channel_id"], title[:120], body_text,
+             json.dumps([*jload(parent["tags"], []), "race"]),
+             parent["priority"], agent_id, parent["id"],
+             parent.get("type_id"), stage, now_iso(), now_iso()))
+        add_event(cid, "race_stage",
+                  f"Race 阶段子任务（{RACE_STAGE_LABELS[stage]}），父任务 #{parent['id']}")
+        add_event(parent["id"], "race_stage_created",
+                  f"已派 Race {RACE_STAGE_LABELS[stage]} 子任务 #{cid}")
+        return dispatch(get_task(cid), bg)
+
+    def race_children(parent_id: int) -> dict:
+        rows = db.q("SELECT * FROM tasks WHERE parent_id=?"
+                    " AND race_stage IS NOT NULL ORDER BY id", (parent_id,))
+        return {r["race_stage"]: r for r in rows}
+
+    def _clip(text, n=8000) -> str:
+        return str(text or "")[:n]
+
+    def race_fail(parent: dict, cfg: dict, phase: str, reason: str,
+                  result: Optional[str] = None) -> None:
+        cfg = {**cfg, "stage": "failed", "failed_stage": phase}
+        save_race(parent["id"], cfg)
+        fields = {"status": "blocked", "error": reason,
+                  "last_heartbeat": now_iso()}
+        if result is not None:
+            fields["result"] = result
+        set_task(parent["id"], **fields)
+        add_event(parent["id"], "race_failed",
+                  f"Race 停在{RACE_PHASE_LABELS.get(phase, phase)}阶段：{reason}")
+        add_message(parent["channel_id"], "system", None, "系统",
+                    f"⚔️ Race 任务「{parent['title']}」停在"
+                    f"{RACE_PHASE_LABELS.get(phase, phase)}阶段：{reason}")
+
+    def start_race(parent_id: int, bg=None) -> dict:
+        with race_lock:
+            parent = get_task(parent_id)
+            cfg = race_config(parent)
+            if not cfg or cfg.get("stage") not in ("pending", None):
+                return parent
+            cfg = {**cfg, "stage": "plan"}
+            save_race(parent_id, cfg)
+            set_task(parent_id, status="running", claimed_at=now_iso(),
+                     last_heartbeat=now_iso(), error=None)
+            add_event(parent_id, "race_started",
+                      "Race 开始：双方案并行（"
+                      f"{cfg['agent_names']['a']} / {cfg['agent_names']['b']}）")
+            req = parent["body"] or parent["title"]
+            for stage, key in (("plan_a", "a"), ("plan_b", "b")):
+                race_child(parent, stage, cfg["agents"][key],
+                           "【Race 双方案阶段】独立给出你的实现方案，不要参考"
+                           "任何其他方案。\n\n【需求】\n" + req +
+                           "\n\n【输出要求】给出完整可落地的方案：思路、关键"
+                           "代码（代码块）、边界情况与验证方法。", bg)
+            return get_task(parent_id)
+
+    def mechanical_check(text: str) -> tuple[bool, str]:
+        """合成结果机械检查：非空且含代码或明确结论。"""
+        t = (text or "").strip()
+        if len(t) < 20:
+            return False, "合成结果为空或过短"
+        has_code = "```" in t or bool(_re_mod.search(
+            r"\b(def|class|function|import|return|const|let|var)\b", t))
+        has_conclusion = any(k in t for k in
+                             ("结论", "最终方案", "实现如下", "方案如下"))
+        if not (has_code or has_conclusion):
+            return False, "合成结果既无代码也无明确结论"
+        return True, "非空且含" + ("代码" if has_code else "明确结论")
+
+    def race_advance(parent_id: int) -> None:
+        with race_lock:
+            parent = db.one("SELECT * FROM tasks WHERE id=?", (parent_id,))
+            if not parent or parent["status"] in (
+                    "cancelled", "done", "superseded", "pending_approval"):
+                return
+            cfg = race_config(parent)
+            if not cfg:
+                return
+            phase = cfg.get("stage") or "pending"
+            if phase in ("done", "failed"):
+                return
+            if phase == "pending":
+                # 批准后由 approve 调 start_race；这里兜底（锁已持有，
+                # start_race 会再抢锁——故直接返回等 approve/巡查）
+                return
+            kids = race_children(parent_id)
+            groups = {"plan": ("plan_a", "plan_b"),
+                      "critique": ("critique_a", "critique_b"),
+                      "synth": ("synth",), "verify": ("verify",)}
+            group = groups.get(phase, ())
+            rows = [kids.get(k) for k in group]
+            if any(r is None for r in rows):
+                return
+            if any(r["status"] not in RACE_OK + RACE_BAD for r in rows):
+                return  # 本阶段还没全部结束
+            bad = [r for r in rows if r["status"] in RACE_BAD]
+            if bad:
+                detail = "；".join(
+                    f"{RACE_STAGE_LABELS.get(r['race_stage'], r['race_stage'])}"
+                    f" {r['status']}：{str(r.get('error') or '')[:200]}"
+                    for r in bad)
+                race_fail(parent, cfg, phase,
+                          f"Race {RACE_PHASE_LABELS[phase]}阶段失败（{detail}）")
+                return
+            req = parent["body"] or parent["title"]
+            agents, names = cfg["agents"], cfg["agent_names"]
+            if phase == "plan":
+                cfg = {**cfg, "stage": "critique"}
+                save_race(parent_id, cfg)
+                set_task(parent_id, status="running",
+                         last_heartbeat=now_iso())
+                add_event(parent_id, "race_critique", "双方案齐，开始互挑错")
+                race_child(parent, "critique_a", agents["a"],
+                           "【Race 互挑错阶段】下面是另一位执行者的方案，"
+                           "请专门挑错：正确性、边界、性能、安全、可维护性，"
+                           "逐条指出问题与修正建议；没问题的地方也说明。\n\n"
+                           "【需求】\n" + req + f"\n\n【{names['b']} 的方案】\n"
+                           + _clip(kids["plan_b"].get("result")))
+                race_child(parent, "critique_b", agents["b"],
+                           "【Race 互挑错阶段】下面是另一位执行者的方案，"
+                           "请专门挑错：正确性、边界、性能、安全、可维护性，"
+                           "逐条指出问题与修正建议；没问题的地方也说明。\n\n"
+                           "【需求】\n" + req + f"\n\n【{names['a']} 的方案】\n"
+                           + _clip(kids["plan_a"].get("result")))
+            elif phase == "critique":
+                cfg = {**cfg, "stage": "synth"}
+                save_race(parent_id, cfg)
+                set_task(parent_id, status="running",
+                         last_heartbeat=now_iso())
+                add_event(parent_id, "race_synth", "互挑错齐，开始合成")
+                race_child(parent, "synth", agents["synth"],
+                           "【Race 合成阶段】综合两份方案与互挑错意见，"
+                           "给出最终实现。吸收被指出的合理问题修正，"
+                           "不要简单拼接。\n\n【需求】\n" + req +
+                           f"\n\n【方案 A（{names['a']}）】\n"
+                           + _clip(kids["plan_a"].get("result")) +
+                           f"\n\n【方案 B（{names['b']}）】\n"
+                           + _clip(kids["plan_b"].get("result")) +
+                           f"\n\n【A 对 B 的挑错】\n"
+                           + _clip(kids["critique_a"].get("result")) +
+                           f"\n\n【B 对 A 的挑错】\n"
+                           + _clip(kids["critique_b"].get("result")) +
+                           "\n\n【输出要求】先给结论，再给完整最终代码"
+                           "（代码块）与验证方法。")
+            elif phase == "synth":
+                synth_result = kids["synth"].get("result") or ""
+                ok, why = mechanical_check(synth_result)
+                cfg = {**cfg, "mechanical": {"ok": ok, "detail": why}}
+                if not ok:
+                    race_fail(parent, cfg, "verify",
+                              f"独立验收机械检查不通过：{why}",
+                              result=synth_result)
+                    return
+                cfg = {**cfg, "stage": "verify"}
+                save_race(parent_id, cfg)
+                set_task(parent_id, status="running",
+                         last_heartbeat=now_iso())
+                add_event(parent_id, "race_verify",
+                          f"机械检查通过（{why}），独立验收中")
+                race_child(parent, "verify", agents["verify"],
+                           "【Race 独立验收阶段】你是独立验收者，没参与"
+                           "方案与合成。核对合成结果是否满足需求：正确性、"
+                           "边界、完整性。\n\n【需求】\n" + req +
+                           "\n\n【合成结果】\n" + _clip(synth_result, 12000) +
+                           "\n\n【输出要求】第一行只写「验收：通过」或"
+                           "「验收：不通过」，随后逐条说明依据；不通过须"
+                           "指出具体缺陷。")
+            elif phase == "verify":
+                verdict_text = kids["verify"].get("result") or ""
+                head = verdict_text[:300]
+                synth_result = kids["synth"].get("result") or ""
+                if "不通过" in head or "未通过" in head:
+                    cfg = {**cfg, "verdict": "fail"}
+                    race_fail(parent, cfg, "verify",
+                              "独立验收不通过：" + _clip(verdict_text, 500),
+                              result=synth_result)
+                    return
+                if "通过" not in head:
+                    cfg = {**cfg, "verdict": "unclear"}
+                    race_fail(parent, cfg, "verify",
+                              "独立验收结论不明确（未给出通过/不通过）："
+                              + _clip(verdict_text, 500),
+                              result=synth_result)
+                    return
+                cfg = {**cfg, "stage": "done", "verdict": "pass"}
+                save_race(parent_id, cfg)
+                final = (synth_result + "\n\n【Race 独立验收：通过】\n"
+                         + _clip(verdict_text, 2000))
+                set_task(parent_id, status=finish_status(parent_id),
+                         result=final, error=None,
+                         last_heartbeat=now_iso())
+                add_event(parent_id, "race_done",
+                          "Race 全流程完成：双方案→互挑错→合成→验收通过")
+                add_message(parent["channel_id"], "system", None, "系统",
+                            f"⚔️ Race 任务「{parent['title']}」全流程完成，"
+                            "合成结果与各阶段记录在任务卡里。")
+
 
     # ---------- execution adapters ----------
     def secret_for(config: dict) -> tuple[Optional[str], Optional[str]]:
@@ -1878,6 +2228,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         agent = db.one("SELECT * FROM agents WHERE id=?", (task["agent_id"],)) if task["agent_id"] else None
         if not agent:
             return
+        if race_config(task) and not task.get("race_stage"):
+            return  # Race 父任务只编排阶段子任务，不直接执行
         config = jload(agent["config"], {})
         adapter = agent["adapter"]
         if adapter == "muse_network":
@@ -1891,6 +2243,24 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             return
         set_task(task_id, status="running", last_heartbeat=now_iso())
         add_event(task_id, "started", f"{agent['name']} 开始执行（{adapter}）")
+        # Shadow 快照：代码类任务由容器智能体执行前，先打包其工作区
+        # task-<id> 目录（范围硬限制在 shadow 模块内）。失败如实记事件，
+        # 不假装快照成功；不阻塞执行（执行本身失败会另行标失败）。
+        if adapter == "container_agent" and is_code_task(task):
+            ws_root = os.environ.get("AGENT_WORKSPACE_DIR", "").strip()
+            if ws_root:
+                try:
+                    snap = await asyncio.to_thread(
+                        shadow_mod.create_snapshot, ws_root, data_dir, task_id,
+                        f"执行前快照（{agent['name']}）",
+                        {"title": task["title"], "body": task["body"],
+                         "result": task.get("result")})
+                    add_event(task_id, "shadow_snapshot",
+                              f"执行前已快照工作区 task-{task_id}："
+                              f"{snap['id']}（{snap['files']} 文件）")
+                except Exception as e:  # noqa: BLE001
+                    add_event(task_id, "shadow_failed",
+                              f"执行前快照失败：{str(e)[:300]}")
         try:
             if adapter == "mock":
                 await asyncio.sleep(1)
@@ -2398,8 +2768,18 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 pass
             try:
                 cutoff = time.time() - lease_seconds
+                # Race 父任务编排兜底推进（正常靠子任务终态钩子）
+                for r in db.q("SELECT id FROM tasks WHERE status='running'"
+                              " AND race IS NOT NULL AND race!=''"
+                              " AND race_stage IS NULL"):
+                    try:
+                        race_advance(r["id"])
+                    except Exception:
+                        pass
                 rows = db.q("SELECT * FROM tasks WHERE status IN ('claimed','running')"
-                            " AND NOT (assign_mode='broadcast' AND parent_id IS NULL)")
+                            " AND NOT (assign_mode='broadcast' AND parent_id IS NULL)"
+                            " AND NOT (race IS NOT NULL AND race!=''"
+                            " AND race_stage IS NULL)")
                 for r in rows:
                     ref = r["last_heartbeat"] or r["claimed_at"] or r["updated_at"]
                     try:
@@ -2855,6 +3235,15 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                         body.assign_mode = "mention"
             if ttype["name"] not in body.tags:
                 body.tags = [*body.tags, ttype["name"]]
+        race_cfg = None
+        if body.race:
+            if not ttype or ttype["name"] != "代码开发":
+                raise HTTPException(400, "Race 对抗模式仅代码开发类任务可选")
+            if body.ledger_only:
+                raise HTTPException(400, "台账卡不能开 Race")
+            race_cfg = build_race_config(body)
+            body.agent_id = race_cfg["agents"]["synth"]
+            body.assign_mode = "mention"
         if not body.channel_id:
             first = db.one("SELECT id FROM channels ORDER BY sort,id LIMIT 1")
             if not first:
@@ -2905,6 +3294,14 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                    (body.channel_id, body.title.strip(), body.body, json.dumps(body.tags), body.priority,
                     body.assign_mode, "pending_approval" if approval else "queued",
                     body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), json.dumps(body.skill_ids), body.checklist_id, body.type_id, now_iso(), now_iso()))
+        if race_cfg:
+            save_race(tid, race_cfg)
+            add_event(tid, "race_created",
+                      "Race 对抗模式：方案 "
+                      f"{race_cfg['agent_names']['a']} / {race_cfg['agent_names']['b']}"
+                      f"，合成 {race_cfg['agent_names']['synth']}"
+                      f"，验收 {race_cfg['agent_names']['verify']}"
+                      + ("（红线需求，先等拍板）" if approval else ""))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
         if via_channel_default:
             add_event(tid, "channel_default", f"频道默认成员：{via_channel_default}")
@@ -2921,6 +3318,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         if body.ledger_only:
             add_event(tid, "ledger_created", "台账卡：只记账不派发")
             return pub_task(db, get_task(tid))
+        if race_cfg:
+            return pub_task(db, start_race(tid, bg))
         return pub_task(db, dispatch(task, bg))
 
     @app.post("/api/tasks", dependencies=[Depends(require_overview_auth)])
@@ -3079,7 +3478,67 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     @app.get("/api/tasks/{tid}", dependencies=[Depends(require_overview_auth)])
     def task_detail(tid: int):
-        return pub_task(db, get_task(tid), detail=True)
+        task = get_task(tid)
+        out = pub_task(db, task, detail=True)
+        out["shadow"] = shadow_info(task)
+        return out
+
+    # ---------- Shadow 快照接口 ----------
+    def _shadow_target(tid: int) -> tuple[dict, dict]:
+        task = get_task(tid)
+        info = shadow_info(task)
+        if not info["available"]:
+            raise HTTPException(409, info["reason"])
+        return task, info
+
+    @app.get("/api/tasks/{tid}/snapshots",
+             dependencies=[Depends(require_overview_auth)])
+    def list_task_snapshots(tid: int):
+        task = get_task(tid)
+        info = shadow_info(task)
+        if not info["available"]:
+            return {**info, "snapshots": []}
+        return {**info, "snapshots": shadow_mod.list_snapshots(
+            data_dir, info["target_task_id"])}
+
+    @app.post("/api/tasks/{tid}/snapshots",
+              dependencies=[Depends(require_overview_auth)])
+    def create_task_snapshot(tid: int, body: SnapshotIn):
+        task, info = _shadow_target(tid)
+        try:
+            snap = shadow_mod.create_snapshot(
+                os.environ.get("AGENT_WORKSPACE_DIR", "").strip(), data_dir,
+                info["target_task_id"], body.label.strip() or "手动快照",
+                {"title": task["title"], "body": task["body"],
+                 "result": task.get("result")})
+        except shadow_mod.ShadowError as e:
+            raise HTTPException(400, str(e))
+        add_event(tid, "shadow_snapshot",
+                  f"手动快照 task-{info['target_task_id']}：{snap['id']}"
+                  f"（{snap['files']} 文件）")
+        return {"ok": True, "snapshot": snap, **info,
+                "snapshots": shadow_mod.list_snapshots(
+                    data_dir, info["target_task_id"])}
+
+    @app.post("/api/tasks/{tid}/snapshots/{sid}/rollback",
+              dependencies=[Depends(require_overview_auth)])
+    def rollback_task_snapshot(tid: int, sid: str):
+        task, info = _shadow_target(tid)
+        try:
+            out = shadow_mod.rollback(
+                os.environ.get("AGENT_WORKSPACE_DIR", "").strip(), data_dir,
+                info["target_task_id"], sid)
+        except shadow_mod.ShadowError as e:
+            raise HTTPException(400, str(e))
+        add_event(tid, "shadow_rollback",
+                  f"已回滚 task-{info['target_task_id']} 工作区到快照 {sid}"
+                  f"（回滚前自动快照 {out['pre_rollback_snapshot']['id']}）")
+        add_message(task["channel_id"], "system", None, "系统",
+                    f"↩️ 任务「{task['title']}」工作区已回滚到快照 {sid}"
+                    "（只恢复该任务目录，回滚前状态已自动快照）")
+        return {**out, **info,
+                "snapshots": shadow_mod.list_snapshots(
+                    data_dir, info["target_task_id"])}
 
     @app.post("/api/tasks/{tid}/approve", dependencies=[Depends(require_overview_auth)])
     def approve_task(tid: int, body: OpinionIn, bg: BackgroundTasks):
@@ -3090,6 +3549,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         add_message(task["channel_id"], "leader", None, "总领导",
                     f"✅ 批准任务「{task['title']}」{('：' + body.opinion) if body.opinion else ''}")
         set_task(tid, status="queued")
+        if race_config(get_task(tid)):
+            return pub_task(db, start_race(tid, bg))
         return pub_task(db, dispatch(get_task(tid), bg))
 
     @app.post("/api/tasks/{tid}/reject", dependencies=[Depends(require_overview_auth)])
@@ -3106,6 +3567,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/tasks/{tid}/reroute", dependencies=[Depends(require_auth)])
     def reroute_task(tid: int, body: RerouteIn, bg: BackgroundTasks):
         task = get_task(tid)
+        if race_config(task):
+            raise HTTPException(409, "Race 任务不能改派（阶段子任务已按选定执行者编排）；"
+                                     "要换阵容请取消后新建 Race")
         if task["status"] in ("done", "cancelled", "pending_approval", "superseded"):
             raise HTTPException(409, f"cannot reroute task in status {task['status']}")
         add_event(tid, "reroute", f"总领导改派{('给 agent ' + str(body.agent_id)) if body.agent_id else ''}")
@@ -3119,6 +3583,13 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(409, f"cannot cancel task in status {task['status']}")
         add_event(tid, "cancelled", "总领导取消")
         r = set_task(tid, status="cancelled", finished_at=now_iso())
+        if race_config(task):
+            for c in db.q("SELECT id FROM tasks WHERE parent_id=?"
+                          " AND race_stage IS NOT NULL AND status IN"
+                          " ('queued','claimed','running','awaiting_pmo','blocked')",
+                          (tid,)):
+                add_event(c["id"], "cancelled", "Race 父任务取消，阶段子任务一并取消")
+                set_task(c["id"], status="cancelled", finished_at=now_iso())
         add_message(task["channel_id"], "system", None, "系统", f"任务「{task['title']}」已取消。")
         return pub_task(db, r)
 
@@ -3139,7 +3610,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         agent = db.one("SELECT * FROM agents WHERE id=?", (task["agent_id"],)) \
             if task["agent_id"] else None
         adapter = agent["adapter"] if agent else ""
-        if task["status"] == "queued":
+        if race_config(task):
+            state, channel = "recorded", "race"
+            note = "已记录（Race 已派发阶段无法中途注入，阶段结果在详情里看）"
+            delivered_at = None
+        elif task["status"] == "queued":
             # 还没开工：直接并入需求正文，开工即生效——真送达
             state, channel = "delivered", "merged_into_body"
             note = "已并入需求，执行开始即生效"
@@ -3213,6 +3688,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/tasks/{tid}/switch", dependencies=[Depends(require_overview_auth)])
     def switch_task(tid: int, body: SwitchIn, bg: BackgroundTasks):
         task = get_task(tid)
+        if race_config(task):
+            raise HTTPException(409, "Race 任务不能换执行者续跑（会打断对抗编排）；"
+                                     "要换阵容请取消后新建 Race")
         if task["status"] not in SWITCHABLE:
             raise HTTPException(409, f"任务状态 {task['status']} 不能换执行者"
                                      "（只支持在办/阻塞任务）")
@@ -3551,13 +4029,16 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     "error": t["error"] if t["status"] in
                     ("failed", "cancelled", "superseded", "blocked") else None,
                     "has_detail": bool(t["body"] or t["result"] or t["error"]),
+                    "race": t.get("race"),
                     "artifacts": []}
         in_progress = [brief(r) for r in db.q(
             "SELECT * FROM tasks WHERE status IN"
-            " ('queued','claimed','running','awaiting_pmo') ORDER BY id DESC LIMIT 1000")]
+            " ('queued','claimed','running','awaiting_pmo')"
+            " AND race_stage IS NULL ORDER BY id DESC LIMIT 1000")]
         decisions = []
         for r in db.q("SELECT * FROM tasks WHERE status IN"
-                      " ('pending_approval','review','blocked') ORDER BY id DESC LIMIT 1000"):
+                      " ('pending_approval','review','blocked')"
+                      " AND race_stage IS NULL ORDER BY id DESC LIMIT 1000"):
             b = brief(r)
             b["kind"] = {"pending_approval": "redline", "review": "review",
                          "blocked": "blocked"}[r["status"]]
@@ -3573,10 +4054,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                               "error": (e.get("summary") or "")[:200] or None,
                               "artifacts": []})
         delivered = [brief(r) for r in db.q(
-            "SELECT * FROM tasks WHERE status='done'"
+            "SELECT * FROM tasks WHERE status='done' AND race_stage IS NULL"
             " ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC LIMIT 1000")]
         failed_recent = [brief(r) for r in db.q(
             "SELECT * FROM tasks WHERE status IN ('failed','cancelled','superseded')"
+            " AND race_stage IS NULL"
             " ORDER BY id DESC LIMIT 1000")]
         quota_data = load_worker_quota()
         agent_rows = db.q("SELECT * FROM agents ORDER BY id")

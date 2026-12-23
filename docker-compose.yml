@@ -27,6 +27,11 @@ services:
       - ./data:/data
       # 可选：secret 文件目录（只读）。文件名 = secret_ref，内容 = 真实值
       - ./secrets:/secrets:ro
+      # 可选（Shadow 快照）：把容器智能体的 workspace 目录挂进来，
+      # 并在 .env 设 AGENT_WORKSPACE_DIR=/agent-workspace。
+      # 代码类任务执行前自动快照其中 task-<任务号> 目录、可一键回滚；
+      # 不挂则快照功能不显示，其余功能不受影响。
+      # - ../container-agent/workspace:/agent-workspace
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8930/api/health', timeout=4).status == 200 else 1)"]
       interval: 30s

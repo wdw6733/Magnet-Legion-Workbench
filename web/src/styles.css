@@ -273,3 +273,18 @@ h2.hot-title { color: var(--acc); }
 .event-time { flex: none; }
 .event-kind { flex: none; color: #8fc3ff; }
 .badge.st-superseded { color: #c9d4e2; }
+
+/* 第三批：Race 对抗模式 + Shadow 快照 */
+.race-box { border: 1px solid #2a3342; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+.race-toggle { display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; flex-wrap: wrap; }
+.race-toggle input { width: 16px; height: 16px; accent-color: var(--acc); }
+.race-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; }
+.race-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--mut); }
+.race-field select { background: #141a23; color: var(--fg, #e6edf3); border: 1px solid #2a3342; border-radius: 8px; padding: 7px 8px; font-size: 13px; min-width: 0; }
+.race-badge { font-size: 11px; color: var(--acc); background: #2a2110; border-radius: 99px; padding: 1px 8px; white-space: nowrap; }
+.race-stages, .shadow-box { margin-top: 10px; border-top: 1px dashed #26303f; padding-top: 8px; }
+.race-stage { margin: 4px 0; }
+.race-stage summary { cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.snap-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0; font-size: 13px; }
+.snap-label { font-weight: 600; }
+.shadow-box > .btn-small { margin-top: 6px; }
