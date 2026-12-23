@@ -62,6 +62,24 @@ def callback(task_id, action, payload):
         print(f"[agent] callback {action} task={task_id} 失败: {e}", flush=True)
 
 
+def fetch_steers(task_id):
+    """步进前取中途追加指令：取走即回执，注入下一步上下文。
+    返回 (steer 文本列表, 任务状态)；取不到返回 ([], "")，不阻塞执行。"""
+    if not WORKBENCH or not AGENT_TOKEN:
+        return [], ""
+    req = urllib.request.Request(
+        f"{WORKBENCH}/api/agent/tasks/{task_id}/steers",
+        headers={"X-Agent-Token": AGENT_TOKEN}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read())
+        return [x.get("content", "") for x in data.get("steers", [])], \
+            data.get("status", "")
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] 取 steer 失败 task={task_id}: {e}", flush=True)
+        return [], ""
+
+
 def safe_path(task_dir: Path, rel: str) -> Path:
     p = (task_dir / rel).resolve()
     if task_dir.resolve() not in p.parents and p != task_dir.resolve():
@@ -195,6 +213,18 @@ def run_task(task_id, title, body):
         tool_outputs = []
         warned = False
         for step in range(MAX_STEPS):
+            steers, task_status = fetch_steers(task_id)
+            if task_status in ("superseded", "cancelled"):
+                print(f"[agent] task={task_id} 已{task_status}（换执行者/取消），"
+                      "停止执行防重复", flush=True)
+                return
+            for content in steers:
+                if content.strip():
+                    messages.append({"role": "user", "content":
+                        f"【中途追加指令】{content}\n请按此纠偏继续，"
+                        "与原需求冲突处以此为准。"})
+                    callback(task_id, "progress",
+                             {"stage": "已收到追加指令", "log": content[:160]})
             if not warned and step >= max(MAX_STEPS - 5, 1):
                 warned = True
                 messages.append({"role": "user", "content":

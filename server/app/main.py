@@ -40,6 +40,37 @@ REDLINE_KEYWORDS = [
     "明文密码", "明文凭据", "明文密钥", "危险命令", "rm -rf", "drop table",
     "格式化磁盘", "删库",
 ]
+# 红线人话风险说明：按命中类别生成一句「动什么 / 能否撤」，审批卡直接显示。
+# 只做说明，不改变审批判定（判定仍走 REDLINE_KEYWORDS / needs_approval 标记）。
+RISK_RULES = [
+    ("delete", ["删除", "删数据", "删库", "清空", "格式化", "drop table", "rm -rf"],
+     "会删除数据，删了找不回（除非另有备份）"),
+    ("pay", ["付款", "支付", "下单", "转账", "扣款", "充值", "购买"],
+     "会产生真实扣款，花出去的钱退回难"),
+    ("publish", ["发布", "对外公开", "上架", "发帖", "群发"],
+     "会对外公开，发出后撤回难"),
+    ("credential", ["明文密码", "明文凭据", "明文密钥", "明文令牌", "明文 token"],
+     "会把密码/密钥明文暴露，泄露后必须轮换"),
+    ("dangerous", ["危险命令", "格式化磁盘"],
+     "含危险命令，可能直接损坏系统或数据"),
+]
+
+def risk_note(title: str, body: str, needs_approval: bool = False):
+    """命中类别拼一句人话；未命中但被标记需审批时给通用说明；否则 None。"""
+    text = f"{title or ''}\n{body or ''}".lower()
+    hits = [note for _kind, kws, note in RISK_RULES
+            if any(k.lower() in text for k in kws)]
+    # 删除与危险命令常同时命中（rm -rf/格式化），去重保序
+    seen, uniq = set(), []
+    for h in hits:
+        if h not in seen:
+            seen.add(h); uniq.append(h)
+    if uniq:
+        return "；".join(uniq) + "。批准后才会真实执行。"
+    if needs_approval:
+        return "已标记需审批：批准后会真实执行，请先确认影响范围、能否撤回。"
+    return None
+
 MAX_ATTEMPTS = 3
 # 中转站预授权六类 scope 与 route 池（通用示例顺序，部署方可按需调整）
 RELAY_SCOPES = {"media-gen", "workspace-files", "research", "general", "run-pack", "skills-sync"}
@@ -196,6 +227,11 @@ CREATE TABLE IF NOT EXISTS checklist(
 CREATE TABLE IF NOT EXISTS task_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
   kind TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT);
+CREATE TABLE IF NOT EXISTS task_steers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
+  content TEXT NOT NULL, state TEXT DEFAULT 'recorded',
+  channel TEXT DEFAULT '', note TEXT DEFAULT '',
+  created_at TEXT, delivered_at TEXT);
 CREATE TABLE IF NOT EXISTS memories(
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT DEFAULT '',
   source_task_id INTEGER, channel_id INTEGER, created_at TEXT);
@@ -1128,7 +1164,9 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
          "attempts": r["attempts"], "needs_approval": bool(r["needs_approval"]),
          "checklist_id": r.get("checklist_id"),
          "type_id": r.get("type_id"), "type_name": type_name,
-         "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), [])}
+         "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), []),
+         "risk_note": risk_note(r["title"], r["body"], bool(r["needs_approval"]))
+         if (r["needs_approval"] or r["status"] == "pending_approval") else None}
     if r["status"] in ("awaiting_pmo", "queued", "pending_approval", "claimed"):
         ref = r.get("updated_at") if r["status"] == "awaiting_pmo" else r.get("created_at")
         t["waiting_seconds"] = _age_seconds(ref)
@@ -1163,6 +1201,8 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     if detail:
         t["events"] = db.q("SELECT id,kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id",
                            (r["id"],))
+        t["steers"] = db.q("SELECT id,content,state,channel,note,created_at,delivered_at"
+                           " FROM task_steers WHERE task_id=? ORDER BY id", (r["id"],))
     return t
 
 
@@ -1301,6 +1341,13 @@ class OpinionIn(BaseModel):
 
 class RerouteIn(BaseModel):
     agent_id: Optional[int] = None
+
+class SteerIn(BaseModel):
+    content: str = ""
+
+class SwitchIn(BaseModel):
+    agent_id: int
+    note: str = ""
 
 class ReviewIn(BaseModel):
     action: str
@@ -1471,6 +1518,39 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             pass
 
 
+    # ---------- 中途追加指令 steer ----------
+    # 送达口径（诚实标注，绝不假装送达）：
+    # - 任务还没开工（queued）：并入需求正文，开工即生效 → delivered
+    # - container_agent：步进前轮询 /api/agent/tasks/{id}/steers 取走并注入
+    #   下一步上下文，取走才算 delivered（回执）
+    # - 其余执行者（同步对话/媒体/互联/中转/桥/webhook）：本轮无法中途注入，
+    #   先 recorded 待执行者查看；重派/续跑/退回重做时随新一轮派发带入并标 delivered
+    def pending_steers(task_id: int) -> list[dict]:
+        return db.q("SELECT * FROM task_steers WHERE task_id=? AND state='recorded'"
+                    " ORDER BY id", (task_id,))
+
+    def mark_steers_delivered(task_id: int, channel: str, note: str,
+                              steer_ids: Optional[list] = None) -> int:
+        rows = pending_steers(task_id)
+        if steer_ids is not None:
+            rows = [r for r in rows if r["id"] in steer_ids]
+        for r in rows:
+            db.x("UPDATE task_steers SET state='delivered',channel=?,note=?,"
+                 "delivered_at=? WHERE id=?", (channel, note, now_iso(), r["id"]))
+            add_event(task_id, "steer_delivered",
+                      f"追加指令已送达（{note}）：{r['content'][:200]}")
+        return len(rows)
+
+    def steer_context(task_id: int, channel: str, note: str) -> str:
+        """新一轮派发时把未送达 steer 拼进需求并标 delivered；无则空串。"""
+        rows = pending_steers(task_id)
+        if not rows:
+            return ""
+        text = "\n\n【中途追加指令（请按此纠偏，优先级高于原需求冲突处）】\n" + \
+            "\n".join(f"- {r['content']}" for r in rows)
+        mark_steers_delivered(task_id, channel, note)
+        return text
+
     # ---------- 对外通知（webhook） ----------
     def get_notify_settings() -> dict:
         row = db.one("SELECT value FROM settings WHERE key='notify'")
@@ -1541,6 +1621,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     def set_task(task_id: int, **fields: Any) -> dict:
         prev = db.one("SELECT status FROM tasks WHERE id=?", (task_id,))
+        # 已转交（superseded）的原卡冻结：原执行者迟到的完成/失败/进度回调
+        # 不得覆盖转交标记，防与续跑任务重复执行、重复交付。
+        if prev and prev["status"] == "superseded" and fields.get("status") \
+                and fields["status"] != "superseded":
+            return get_task(task_id)
         fields["updated_at"] = now_iso()
         if fields.get("status") == "done" and not fields.get("finished_at"):
             fields["finished_at"] = fields["updated_at"]
@@ -1787,7 +1872,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     async def execute_task(task_id: int, auto_reroute: bool = True) -> None:
         task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
-        if not task or task["status"] in ("cancelled", "done", "review", "pending_approval"):
+        if not task or task["status"] in ("cancelled", "done", "review",
+                                          "pending_approval", "superseded"):
             return
         agent = db.one("SELECT * FROM agents WHERE id=?", (task["agent_id"],)) if task["agent_id"] else None
         if not agent:
@@ -1808,8 +1894,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         try:
             if adapter == "mock":
                 await asyncio.sleep(1)
+                extra = steer_context(task_id, "mock", "模拟执行收尾时带入")
                 result = (f"【Mock 示例结果】任务「{task['title']}」已由 {agent['name']} 模拟完成。\n"
-                          f"正文摘要：{(task['body'] or '')[:200]}")
+                          f"正文摘要：{(task['body'] or '')[:200]}" + extra)
                 set_task(task_id, status=finish_status(task_id), result=result, error=None)
                 add_event(task_id, "completed", "mock 完成，进入待验收")
                 add_message(task["channel_id"], "agent", agent["id"], agent["name"],
@@ -1831,7 +1918,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 headers = {"Content-Type": "application/json"}
                 if secret:
                     headers["Authorization"] = f"Bearer {secret}"
-                user_content: object = f"# {task['title']}\n\n{task['body']}"
+                user_content: object = (f"# {task['title']}\n\n{task['body']}"
+                                        + steer_context(task_id, adapter, "本轮派发带入"))
                 atts = jload(task.get("attachments"), [])
                 img_atts = [a for a in atts if str(a.get("mime", "")).startswith("image/")
                             or str(a.get("url", "")).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))]
@@ -1890,6 +1978,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 prompt = (task["body"] or task["title"]).strip()
                 for a in db.q("SELECT name FROM agents"):
                     prompt = prompt.replace(f"@{a['name']}", "").strip()
+                prompt += steer_context(task_id, adapter, "本轮派发带入")
                 origin = base.split("/v1")[0] if "/v1" in base else base
 
                 def abs_url(u: str) -> str:
@@ -1965,7 +2054,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     await block_task(get_task(task_id), f"{agent['name']} {err}。")
                     return
                 duration = max(1, min(int(config.get("duration") or 15), 60))
-                prompt = (task["body"] or task["title"]).strip()
+                prompt = (task["body"] or task["title"]).strip() \
+                    + steer_context(task_id, adapter, "本轮派发带入")
                 for a in db.q("SELECT name FROM agents"):
                     prompt = prompt.replace(f"@{a['name']}", "").strip()
                 system = (
@@ -2030,7 +2120,8 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     await block_task(get_task(task_id),
                                      f"scope {scope!r} 不在预授权六类 {sorted(RELAY_SCOPES)}，不派发。")
                     return
-                ask = (task["body"] or task["title"] or "").strip() + att_note(task)
+                ask = ((task["body"] or task["title"] or "").strip() + att_note(task)
+                       + steer_context(task_id, adapter, "本轮派单带入"))
                 skill_ctx = skill_text(db, task, agent)
                 if skill_ctx:
                     ask += "\n" + skill_ctx
@@ -2060,7 +2151,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 last_err = ""
                 async with httpx.AsyncClient(timeout=30) as client:
                     for worker in pool:
-                        if get_task(task_id)["status"] in ("cancelled",):
+                        if get_task(task_id)["status"] in ("cancelled", "superseded"):
                             return
                         try:
                             payload = relay_sign_payload(worker, scope, task["title"], ask)
@@ -2085,7 +2176,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                         while waited < max_wait:
                             await asyncio.sleep(poll_s)
                             waited += poll_s
-                            if get_task(task_id)["status"] in ("cancelled",):
+                            if get_task(task_id)["status"] in ("cancelled", "superseded"):
                                 try:
                                     await client.post(f"{relay_url}/tasks/{relay_id}/cancel",
                                                       headers=headers, json={})
@@ -2157,7 +2248,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     account, why = pick_bridge_account(qdata, _time.time())
                     add_event(task_id, "bridge_auto_assign",
                               why if account else f"自动分配无数据（{why}），回退桥内分配")
-                intent = f"# {task['title']}\n\n{task['body']}" + att_note(task) + skill_text(db, task, agent)
+                intent = (f"# {task['title']}\n\n{task['body']}" + att_note(task)
+                          + skill_text(db, task, agent)
+                          + steer_context(task_id, adapter, "本轮入队带入"))
                 headers = {"Content-Type": "application/json"}
                 if secret:
                     headers["Authorization"] = f"Bearer {secret}"
@@ -2174,7 +2267,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     while waited < 3600:
                         await asyncio.sleep(10)
                         waited += 10
-                        if get_task(task_id)["status"] in ("cancelled",):
+                        if get_task(task_id)["status"] in ("cancelled", "superseded"):
                             return
                         set_task(task_id, last_heartbeat=now_iso())
                         try:
@@ -2218,10 +2311,13 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             if secret:
                 headers["Authorization"] = f"Bearer {secret}"
             payload = {"task_id": task_id, "channel_id": task["channel_id"],
-                       "title": task["title"], "body": (task["body"] or "") + att_note(task) + skill_text(db, task, agent),
+                       "title": task["title"], "body": (task["body"] or "") + att_note(task)
+                       + skill_text(db, task, agent)
+                       + steer_context(task_id, adapter, "本轮入队带入"),
                        "tags": jload(task["tags"], []), "priority": task["priority"],
                        "agent": agent["name"], "config_public": pub_config(config),
-                       "callback": {"heartbeat": f"/api/agent/tasks/{task_id}/heartbeat",
+                       "callback": {"steers": f"/api/agent/tasks/{task_id}/steers",
+                                    "heartbeat": f"/api/agent/tasks/{task_id}/heartbeat",
                                     "progress": f"/api/agent/tasks/{task_id}/progress",
                                     "complete": f"/api/agent/tasks/{task_id}/complete",
                                     "fail": f"/api/agent/tasks/{task_id}/fail",
@@ -3010,7 +3106,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/tasks/{tid}/reroute", dependencies=[Depends(require_auth)])
     def reroute_task(tid: int, body: RerouteIn, bg: BackgroundTasks):
         task = get_task(tid)
-        if task["status"] in ("done", "cancelled", "pending_approval"):
+        if task["status"] in ("done", "cancelled", "pending_approval", "superseded"):
             raise HTTPException(409, f"cannot reroute task in status {task['status']}")
         add_event(tid, "reroute", f"总领导改派{('给 agent ' + str(body.agent_id)) if body.agent_id else ''}")
         set_task(tid, status="queued", result=None, error=None, finished_at=None)
@@ -3019,12 +3115,160 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/tasks/{tid}/cancel", dependencies=[Depends(require_overview_auth)])
     def cancel_task(tid: int):
         task = get_task(tid)
-        if task["status"] in ("done", "cancelled"):
+        if task["status"] in ("done", "cancelled", "superseded"):
             raise HTTPException(409, f"cannot cancel task in status {task['status']}")
         add_event(tid, "cancelled", "总领导取消")
         r = set_task(tid, status="cancelled", finished_at=now_iso())
         add_message(task["channel_id"], "system", None, "系统", f"任务「{task['title']}」已取消。")
         return pub_task(db, r)
+
+
+    # ---------- 中途追加指令 / 换执行者续跑 ----------
+    STEERABLE = ("queued", "claimed", "running", "awaiting_pmo", "blocked")
+    SWITCHABLE = ("queued", "claimed", "running", "awaiting_pmo", "blocked")
+
+    @app.post("/api/tasks/{tid}/steer", dependencies=[Depends(require_overview_auth)])
+    def steer_task(tid: int, body: SteerIn):
+        task = get_task(tid)
+        content = (body.content or "").strip()
+        if not content:
+            raise HTTPException(400, "追加指令不能为空")
+        if task["status"] not in STEERABLE:
+            raise HTTPException(409, f"任务状态 {task['status']} 不能追加指令"
+                                     "（只支持在办/阻塞任务）")
+        agent = db.one("SELECT * FROM agents WHERE id=?", (task["agent_id"],)) \
+            if task["agent_id"] else None
+        adapter = agent["adapter"] if agent else ""
+        if task["status"] == "queued":
+            # 还没开工：直接并入需求正文，开工即生效——真送达
+            state, channel = "delivered", "merged_into_body"
+            note = "已并入需求，执行开始即生效"
+            set_task(tid, body=(task["body"] or "") +
+                     f"\n\n【中途追加指令】{content}")
+            delivered_at = now_iso()
+        elif adapter == "container_agent":
+            state, channel = "recorded", "container_poll"
+            note = "已记录，容器智能体下一步进前取走注入，取走后显示已送达"
+            delivered_at = None
+        elif adapter == "muse_network":
+            state, channel = "recorded", "network"
+            note = "已记录，待执行者查看（互联成员需经网关转发，本轮不保证中途送达）"
+            delivered_at = None
+        elif adapter in ("muse_relay", "launcher_bridge"):
+            state, channel = "recorded", adapter
+            note = "已记录，待执行者查看（已派出的单无法中途注入，续跑/重派时自动带入）"
+            delivered_at = None
+        else:
+            state, channel = "recorded", adapter or "unassigned"
+            note = "已记录，待执行者查看（本轮执行无法中途注入，续跑/重派时自动带入）"
+            delivered_at = None
+        sid = db.x("INSERT INTO task_steers(task_id,content,state,channel,note,"
+                   "created_at,delivered_at) VALUES(?,?,?,?,?,?,?)",
+                   (tid, content, state, channel, note, now_iso(), delivered_at))
+        add_event(tid, "steer", f"追加指令（{state}）：{content[:500]}")
+        publish("task.updated", pub_task(db, get_task(tid)))
+        return {"ok": True, "steer": db.one("SELECT * FROM task_steers WHERE id=?",
+                                            (sid,)),
+                "delivery_note": note}
+
+    def build_handover(task: dict, note: str = "") -> str:
+        events = db.q("SELECT kind,detail,created_at FROM task_events"
+                      " WHERE task_id=? ORDER BY id", (task["id"],))
+        progress = [e for e in events if e["kind"] in
+                    ("progress", "started", "relay_progress", "bridge_progress",
+                     "relay_dispatched", "bridge_dispatched", "enqueued",
+                     "awaiting_pmo", "blocked", "failed")][-20:]
+        steers = db.q("SELECT content,state FROM task_steers WHERE task_id=?"
+                      " ORDER BY id", (task["id"],))
+        artifacts = jload(task.get("artifacts"), [])
+        atts = jload(task.get("attachments"), [])
+        lines = [
+            f"【续跑交接】这是任务 #{task['id']}「{task['title']}」换执行者后的续跑单。",
+            "原执行者已停止（原卡标记已转交），请接着已完成的部分继续，"
+            "不要从头重做已完成的工作；先核对下面的进度与产物再动手。",
+            "", "【原需求】", task["body"] or task["title"],
+        ]
+        if note.strip():
+            lines += ["", "【换人备注】", note.strip()]
+        if progress:
+            lines += ["", "【已完成部分 / 进度日志】"] + \
+                [f"- [{e['created_at']}] {e['kind']}：{e['detail']}" for e in progress]
+        if task.get("result"):
+            lines += ["", "【原执行者已产出的部分结果】", str(task["result"])[:4000]]
+        if task.get("error"):
+            lines += ["", "【原任务阻塞/错误】", str(task["error"])[:1000]]
+        if artifacts:
+            lines += ["", "【已有产物】"] + \
+                [f"- {a.get('name') or '产物'}：{a.get('url') or a}" if isinstance(a, dict)
+                 else f"- {a}" for a in artifacts]
+        if atts:
+            lines += ["", "【原附件】"] + \
+                [f"- {a.get('name') or a.get('url') or a}" if isinstance(a, dict)
+                 else f"- {a}" for a in atts]
+        if steers:
+            lines += ["", "【中途追加指令记录（全部有效，冲突处以最新为准）】"] + \
+                [f"- {x['content']}" for x in steers]
+        return "\n".join(lines)
+
+    @app.post("/api/tasks/{tid}/switch", dependencies=[Depends(require_overview_auth)])
+    def switch_task(tid: int, body: SwitchIn, bg: BackgroundTasks):
+        task = get_task(tid)
+        if task["status"] not in SWITCHABLE:
+            raise HTTPException(409, f"任务状态 {task['status']} 不能换执行者"
+                                     "（只支持在办/阻塞任务）")
+        agent = db.one("SELECT * FROM agents WHERE id=?", (body.agent_id,))
+        if not agent:
+            raise HTTPException(404, "新执行者不存在")
+        if not agent["enabled"]:
+            raise HTTPException(400, f"「{agent['name']}」未启用，先启用再换")
+        if task["agent_id"] == body.agent_id:
+            raise HTTPException(400, "新执行者与原执行者相同，无需换")
+        old_agent = db.one("SELECT name FROM agents WHERE id=?",
+                           (task["agent_id"],)) if task["agent_id"] else None
+        handover = build_handover(task, body.note)
+        # 红线未批过的原卡续跑仍要审批，不借换人绕过；已批/非红线直接派发
+        approved = bool(db.one("SELECT id FROM task_events WHERE task_id=?"
+                               " AND kind='approved'", (tid,)))
+        need_approval = bool(task["needs_approval"]) and not approved
+        title = task["title"] if task["title"].endswith("（续跑）") \
+            else task["title"] + "（续跑）"
+        new_id = db.x(
+            "INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,"
+            "status,agent_id,needs_approval,attachments,auto_accept,skill_ids,"
+            "type_id,created_at,updated_at) VALUES(?,?,?,?,?,'mention',?,?,?,?,?,?,?,?,?)",
+            (task["channel_id"], title, handover, task["tags"], task["priority"],
+             "pending_approval" if need_approval else "queued", body.agent_id,
+             int(need_approval), task.get("attachments") or "[]",
+             task.get("auto_accept") or 0, task.get("skill_ids") or "[]",
+             task.get("type_id"), now_iso(), now_iso()))
+        add_event(new_id, "handover_from",
+                  f"由任务 #{tid} 换执行者续跑"
+                  f"（{old_agent['name'] if old_agent else '未指派'} → {agent['name']}），"
+                  "交接上下文已拼入需求")
+        # 原卡冻结为已转交：原执行者还在跑也以此为准，迟到回调不再覆盖
+        was_running = task["status"] in ("claimed", "running", "awaiting_pmo")
+        add_event(tid, "superseded",
+                  f"已转交续跑任务 #{new_id}（新执行者 {agent['name']}）；"
+                  + ("原执行者可能还在跑，已标记 superseded 取消其交付资格，"
+                     "防重复执行" if was_running else "原卡停止推进"))
+        set_task(tid, status="superseded", finished_at=now_iso(),
+                 error=f"已转交续跑任务 #{new_id}（{agent['name']}）"
+                       + ("；原执行已取消（superseded），防重复执行" if was_running else ""))
+        add_message(task["channel_id"], "system", None, "系统",
+                    f"任务「{task['title']}」已换执行者续跑："
+                    f"{old_agent['name'] if old_agent else '未指派'} → {agent['name']}"
+                    f"（新任务 #{new_id}），原卡 #{tid} 已标记转交。")
+        if need_approval:
+            add_event(new_id, "approval_requested", "红线任务换人续跑，仍需审批")
+            publish("approval.requested", pub_task(db, get_task(new_id)))
+            new_task = pub_task(db, get_task(new_id))
+        else:
+            new_task = pub_task(db, dispatch(get_task(new_id), bg))
+        return {"ok": True, "task": new_task,
+                "superseded_task_id": tid, "new_task_id": new_id,
+                "note": f"原任务 #{tid} 已标记已转交，新任务 #{new_id} "
+                        f"由 {agent['name']} 续跑"
+                        + ("（红线未批，先进等你拍板）" if need_approval else "")}
 
     @app.delete("/api/tasks/{tid}", dependencies=[Depends(require_auth)])
     def delete_task(tid: int):
@@ -3183,6 +3427,19 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(409, err)
         return {"exception": exc}
 
+    @app.get("/api/agent/tasks/{tid}/steers")
+    def cb_steers(tid: int, agent: dict = Depends(require_agent)):
+        """执行者步进前取走未送达 steer：取走即回执（标 delivered）。
+        容器智能体每步调用；其它入队式执行者也可按此契约接入。"""
+        task = agent_task(agent, tid)
+        rows = pending_steers(tid)
+        if rows and task["status"] != "superseded":
+            mark_steers_delivered(tid, agent["adapter"],
+                                  f"{agent['name']} 步进前取走注入")
+        return {"ok": True, "status": task["status"],
+                "steers": [{"id": r["id"], "content": r["content"],
+                            "created_at": r["created_at"]} for r in rows]}
+
     @app.post("/api/agent/tasks/{tid}/heartbeat")
     def cb_heartbeat(tid: int, body: HeartbeatIn, agent: dict = Depends(require_agent)):
         task = agent_task(agent, tid)
@@ -3278,7 +3535,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             # 再走 /api/tasks/{id} 取详情，列表再多也不撑爆响应。
             t = pub_task(db, r)
             return {"id": t["id"], "title": t["title"], "status": t["status"],
+                    "agent_id": t["agent_id"],
                     "agent_name": t["agent_name"], "type_name": t.get("type_name"),
+                    "risk_note": t.get("risk_note"),
                     "body": None,
                     "created_at": t["created_at"], "claimed_at": t["claimed_at"],
                     "updated_at": t["updated_at"], "finished_at": t["finished_at"],
@@ -3288,7 +3547,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                     "duration_basis": t["duration_basis"],
                     "duration_final": t["duration_final"],
                     "usage": t["usage"],
-                    "result": None, "error": None,
+                    "result": None,
+                    "error": t["error"] if t["status"] in
+                    ("failed", "cancelled", "superseded", "blocked") else None,
                     "has_detail": bool(t["body"] or t["result"] or t["error"]),
                     "artifacts": []}
         in_progress = [brief(r) for r in db.q(
@@ -3315,7 +3576,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             "SELECT * FROM tasks WHERE status='done'"
             " ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC LIMIT 1000")]
         failed_recent = [brief(r) for r in db.q(
-            "SELECT * FROM tasks WHERE status IN ('failed','cancelled')"
+            "SELECT * FROM tasks WHERE status IN ('failed','cancelled','superseded')"
             " ORDER BY id DESC LIMIT 1000")]
         quota_data = load_worker_quota()
         agent_rows = db.q("SELECT * FROM agents ORDER BY id")

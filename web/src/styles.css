@@ -242,3 +242,34 @@ h2.hot-title { color: var(--acc); }
 .backup-chips { margin-top: 8px; opacity: .92; }
 .cost-line { color: var(--mut); font-size: 12.5px; margin-top: 6px; }
 .config-sub { color: var(--mut); font-size: 12.5px; margin: 12px 0 2px; letter-spacing: 1px; }
+
+/* ---- 第二批：风险说明 / steer / 换执行者 ---- */
+.risk-note {
+  margin: 0 11px 8px 27px; background: #3a2413; border: 1px solid #7a4a1f;
+  color: #ffd9a8; border-radius: 10px; padding: 7px 10px; font-size: 13px;
+  line-height: 1.45; white-space: normal;
+}
+.steer-list { margin-top: 8px; }
+.steer-item {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline;
+  font-size: 13px; padding: 4px 0; border-bottom: 1px dashed #20262f;
+}
+.steer-item:last-child { border-bottom: 0; }
+.steer-ok { color: #7ee2a3; flex: none; font-size: 12px; }
+.steer-wait { color: var(--acc); flex: none; font-size: 12px; }
+.steer-note { color: var(--mut); font-size: 12px; }
+.steer-form, .switch-form { display: flex; gap: 8px; margin-top: 9px; }
+.steer-input, .switch-select {
+  flex: 1; min-width: 0; background: #10141a; border: 1px solid var(--line);
+  border-radius: 9px; color: var(--txt); padding: 8px 10px; font-size: 13.5px;
+  font-family: inherit;
+}
+.steer-input:focus, .switch-select:focus { outline: none; border-color: var(--acc); }
+.steer-form .btn-small, .switch-form .btn-small { flex: none; }
+.steer-form .btn-small:disabled, .switch-form .btn-small:disabled { opacity: .45; }
+.event-log { margin-top: 9px; font-size: 12.5px; color: var(--mut); }
+.event-log summary { cursor: pointer; }
+.event-item { display: flex; gap: 8px; padding: 3px 0; align-items: baseline; }
+.event-time { flex: none; }
+.event-kind { flex: none; color: #8fc3ff; }
+.badge.st-superseded { color: #c9d4e2; }

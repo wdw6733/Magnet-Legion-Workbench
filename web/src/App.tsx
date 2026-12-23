@@ -20,7 +20,8 @@ type Agent = {
 
 type Item = {
   id: number | null; exception_id?: number; title: string; status: string;
-  kind?: string; agent_name: string | null; type_name?: string | null;
+  kind?: string; agent_id?: number | null; agent_name: string | null;
+  type_name?: string | null; risk_note?: string | null;
   body?: string | null; created_at: string | null; updated_at: string | null;
   finished_at: string | null; waiting_seconds: number | null;
   waiting_overdue: boolean; result: string | null; error: string | null;
@@ -30,9 +31,16 @@ type Item = {
   artifacts: { type?: string; url?: string }[];
 };
 
+type Steer = {
+  id: number; content: string; state: string; channel: string; note: string;
+  created_at: string; delivered_at: string | null;
+};
+
 type TaskDetail = {
   body: string | null; result: string | null; error: string | null;
-  agent_name?: string | null;
+  status?: string; agent_id?: number | null; agent_name?: string | null;
+  risk_note?: string | null; steers?: Steer[];
+  events?: { id: number; kind: string; detail: string; created_at: string }[];
   duration_seconds?: number | null; duration_basis?: string | null;
   duration_final?: boolean; usage?: Record<string, number> | null;
   artifacts: { type?: string; url?: string }[];
@@ -51,7 +59,7 @@ const STATUS_LABEL: Record<string, string> = {
   queued: "排队中", claimed: "已认领", running: "执行中",
   awaiting_pmo: "待转发", pending_approval: "待审批", review: "待验收",
   blocked: "阻塞", exception: "例外待拍板", done: "已交付",
-  failed: "失败", cancelled: "已取消",
+  failed: "失败", cancelled: "已取消", superseded: "已转交",
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -127,27 +135,71 @@ const DOT_CLASS: Record<string, string> = {
   failed: "dot-failed", cancelled: "dot-failed",
 };
 
-function Row({ item, onDecide }: {
+const ACTIONABLE = ["queued", "claimed", "running", "awaiting_pmo", "blocked"];
+
+function Row({ item, onDecide, agents, onChanged }: {
   item: Item;
   onDecide?: (id: number, action: "approve" | "reject") => void;
+  agents?: Agent[];
+  onChanged?: (msg: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [detailErr, setDetailErr] = useState("");
+  const [steerText, setSteerText] = useState("");
+  const [switchId, setSwitchId] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
   const when = item.finished_at || item.updated_at || item.created_at;
-  const expandable = Boolean(item.has_detail || item.body || item.result || item.error);
+  const actionable = item.id != null && ACTIONABLE.includes(item.status);
+  const expandable = Boolean(item.has_detail || item.body || item.result
+    || item.error || actionable || item.status === "pending_approval");
   const body = detail?.body ?? item.body;
   const result = detail?.result ?? item.result;
   const error = detail?.error ?? item.error;
   const artifacts = detail?.artifacts ?? item.artifacts;
+  const riskNote = detail?.risk_note ?? item.risk_note;
+  const loadDetail = () => {
+    if (item.id == null) return;
+    api<TaskDetail>(`/api/tasks/${item.id}`)
+      .then(setDetail)
+      .catch((e) => setDetailErr(`详情加载失败：${e instanceof Error ? e.message : String(e)}`));
+  };
   const toggle = () => {
     const next = !open;
     setOpen(next);
-    if (next && item.id != null && !detail && item.has_detail) {
-      api<TaskDetail>(`/api/tasks/${item.id}`)
-        .then(setDetail)
-        .catch((e) => setDetailErr(`详情加载失败：${e instanceof Error ? e.message : String(e)}`));
-    }
+    if (next && !detail) loadDetail();
+  };
+  const sendSteer = async () => {
+    const content = steerText.trim();
+    if (!content || item.id == null) return;
+    setBusy(true);
+    try {
+      const r = await api<{ delivery_note: string }>(`/api/tasks/${item.id}/steer`, {
+        method: "POST", body: JSON.stringify({ content }),
+      });
+      setSteerText("");
+      onChanged?.(`任务 #${item.id} 追加指令：${r.delivery_note}`);
+      loadDetail();
+    } catch (e) {
+      onChanged?.(`追加失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally { setBusy(false); }
+  };
+  const doSwitch = async () => {
+    if (item.id == null || switchId == null) return;
+    const target = (agents || []).find((a) => a.id === switchId);
+    if (!window.confirm(
+      `把任务 #${item.id} 换给「${target?.name || ""}」续跑？`
+      + "原卡会标记已转交并停止推进（防重复执行），"
+      + "需求+进度+产物+追加指令自动拼交接上下文。")) return;
+    setBusy(true);
+    try {
+      const r = await api<{ note: string }>(`/api/tasks/${item.id}/switch`, {
+        method: "POST", body: JSON.stringify({ agent_id: switchId }),
+      });
+      onChanged?.(r.note);
+    } catch (e) {
+      onChanged?.(`换执行者失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally { setBusy(false); }
   };
   const label = item.kind ? KIND_LABEL[item.kind] || item.kind
     : STATUS_LABEL[item.status] || item.status;
@@ -169,6 +221,9 @@ function Row({ item, onDecide }: {
         {when && <span className="row-time">{fmtTime(when)}</span>}
         {expandable && <span className="row-chev">{open ? "▲" : "▼"}</span>}
       </div>
+      {item.status === "pending_approval" && riskNote && (
+        <div className="risk-note">⚠️ 风险：{riskNote}</div>
+      )}
       {onDecide && item.id != null && item.status === "pending_approval" && (
         <div className="decide-row compact">
           <button className="btn-approve" onClick={() => onDecide(item.id!, "approve")}>
@@ -220,6 +275,59 @@ function Row({ item, onDecide }: {
               )}
             </div>
           )}
+          {detail?.steers && detail.steers.length > 0 && (
+            <div className="steer-list">
+              <div className="detail-label">中途追加指令</div>
+              {detail.steers.map((st) => (
+                <div key={st.id} className="steer-item">
+                  <span className={st.state === "delivered" ? "steer-ok" : "steer-wait"}>
+                    {st.state === "delivered" ? "✅ 已送达" : "📝 已记录，待执行者查看"}
+                  </span>
+                  <span>{st.content}</span>
+                  <span className="steer-note">{st.note}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {actionable && (
+            <div className="steer-form">
+              <input className="steer-input" placeholder="中途追加指令，如：结论提前、产物换目录…"
+                value={steerText} onChange={(e) => setSteerText(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && void sendSteer()} />
+              <button className="btn-small" disabled={busy || !steerText.trim()}
+                onClick={() => void sendSteer()}>
+                发送
+              </button>
+            </div>
+          )}
+          {actionable && agents && agents.length > 0 && (
+            <div className="switch-form">
+              <select className="switch-select" value={switchId ?? 0}
+                onChange={(e) => setSwitchId(Number(e.target.value) || null)}>
+                <option value={0}>换执行者续跑…</option>
+                {agents.filter((a) => a.id !== (detail?.agent_id ?? item.agent_id))
+                  .map((a) => (
+                    <option key={a.id} value={a.id}>{a.name}</option>
+                  ))}
+              </select>
+              <button className="btn-small" disabled={busy || switchId == null}
+                onClick={() => void doSwitch()}>
+                换人续跑
+              </button>
+            </div>
+          )}
+          {detail?.events && detail.events.length > 0 && (
+            <details className="event-log">
+              <summary>事件日志（{detail.events.length}）</summary>
+              {detail.events.slice(-15).map((e) => (
+                <div key={e.id} className="event-item">
+                  <span className="event-time">{fmtTime(e.created_at)}</span>
+                  <span className="event-kind">{e.kind}</span>
+                  <span>{e.detail}</span>
+                </div>
+              ))}
+            </details>
+          )}
         </div>
       )}
     </div>
@@ -228,9 +336,11 @@ function Row({ item, onDecide }: {
 
 const PAGE = 5;
 
-function Column({ title, items, empty, hot, onDecide }: {
+function Column({ title, items, empty, hot, onDecide, agents, onChanged }: {
   title: string; items: Item[]; empty: string; hot?: boolean;
   onDecide?: (id: number, action: "approve" | "reject") => void;
+  agents?: Agent[];
+  onChanged?: (msg: string) => void;
 }) {
   const [page, setPage] = useState(0);
   const pages = Math.max(1, Math.ceil(items.length / PAGE));
@@ -247,7 +357,8 @@ function Column({ title, items, empty, hot, onDecide }: {
         <>
           <div className="col-list">
             {visible.map((it, i) => (
-              <Row key={it.id ?? `e${it.exception_id ?? i}`} item={it} onDecide={onDecide} />
+              <Row key={it.id ?? `e${it.exception_id ?? i}`} item={it} onDecide={onDecide}
+                agents={agents} onChanged={onChanged} />
             ))}
           </div>
           {pages > 1 && (
@@ -410,6 +521,11 @@ export default function App() {
     } catch (e) {
       flash(`操作失败：${e instanceof Error ? e.message : String(e)}`);
     }
+  };
+
+  const onCardChanged = (msg: string) => {
+    flash(msg);
+    void load();
   };
 
   const setDefaultAgent = async (tid: number, aid: number) => {
@@ -583,13 +699,15 @@ export default function App() {
         <div className="columns">
           <Column title="⏳ 等你拍板" items={data.decisions}
             empty="没有等你拍板的事" hot
-            onDecide={(id, action) => void decide(id, action)} />
-          <Column title="🔄 在办" items={data.in_progress} empty="当前没有在办任务" />
+            onDecide={(id, action) => void decide(id, action)}
+            agents={enabledAgents} onChanged={onCardChanged} />
+          <Column title="🔄 在办" items={data.in_progress} empty="当前没有在办任务"
+            agents={enabledAgents} onChanged={onCardChanged} />
           <Column title="✅ 已交付" items={data.delivered} empty="还没有已交付任务" />
         </div>
       )}
       {data && data.failed_recent.length > 0 && (
-        <Column title="最近失败/取消" items={data.failed_recent} empty="" />
+        <Column title="最近失败/取消/转交" items={data.failed_recent} empty="" />
       )}
 
       <section className="config">
