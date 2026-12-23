@@ -4925,7 +4925,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         video = None
         if vq.get("configured"):
             video = {"available": vq["available"], "total": vq["total"],
-                     "accounts": vq["accounts"], "error": vq["error"],
+                     "accounts": [{**a, "label": batch4_mod.mask_account_label(
+                         a.get("label"))} for a in vq["accounts"]],
+                     "error": vq["error"],
                      "quota_exhausted": vq["quota_exhausted"],
                      "note": vq["note"], "fetched_at": vq["fetched_at"]}
         today = batch4_mod.today_task_stats(

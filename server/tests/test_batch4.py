@@ -347,3 +347,8 @@ def test_today_stats_pure():
     assert st["done"] == 1 and st["failed"] == 1
     assert st["success_rate"] == 0.5
     assert st["error_distribution"] == [{"category": "额度不足", "count": 1}]
+
+
+def test_mask_account_label():
+    assert b4.mask_account_label("acct-a:someone@example.com") == "acct-a"
+    assert b4.mask_account_label("plain") == "plain"

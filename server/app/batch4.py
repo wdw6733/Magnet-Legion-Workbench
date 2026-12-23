@@ -430,3 +430,10 @@ def today_task_stats(tasks: list[dict], now: datetime, tz) -> dict:
             "error_distribution": [
                 {"category": k, "count": v}
                 for k, v in sorted(errors.items(), key=lambda x: -x[1])]}
+
+
+def mask_account_label(label: Any) -> str:
+    """账号标签脱敏：大盘免登录可见，邮箱样式只留冒号前/首段。"""
+    t = str(label or "账号")
+    t = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "", t)
+    return t.rstrip(":： ") or "账号"
