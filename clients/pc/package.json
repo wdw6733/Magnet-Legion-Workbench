@@ -1,1 +1,0 @@
-{"devDependencies":{"@tauri-apps/cli":"^2.0.0"},"name":"magnet-legion-workbench-pc","private":true,"scripts":{"build":"tauri build","dev":"tauri dev","icon":"tauri icon src-tauri/icons/icon.png","tauri":"tauri"},"type":"module","version":"0.1.0"}

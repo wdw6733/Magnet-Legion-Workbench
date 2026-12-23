@@ -1142,6 +1142,7 @@ class TaskIn(BaseModel):
     skill_ids: list[int] = []
     use_channel_default: bool = True
     checklist_id: Optional[int] = None  # 清单下发防重：同清单同标题已有未结束任务则拒绝
+    ledger_only: bool = False  # 台账卡：只记账不派发（聊天里已派活，PMO 回写进度/结果）
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -1431,7 +1432,17 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             return None
         return row
 
+    def _service_token_ok(authorization: str) -> bool:
+        """可选服务令牌（LEGION_SERVICE_TOKEN，默认未设置=关闭）：
+        供外部台账/自动化脚本以 leader 身份调用 API，值只放部署机 .env。"""
+        expected = os.environ.get("LEGION_SERVICE_TOKEN", "").strip()
+        if not expected or not authorization.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(authorization[7:].strip(), expected)
+
     def require_auth(request: Request, authorization: str = Header(default="")) -> None:
+        if _service_token_ok(authorization):
+            return
         row = session_of(authorization)
         if not row:
             raise HTTPException(401, "unauthorized")
@@ -1440,9 +1451,19 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(403, "访客只读账号，不能修改")
 
     def require_leader(authorization: str = Header(default="")) -> None:
+        if _service_token_ok(authorization):
+            return
         row = session_of(authorization)
         if not row or (row.get("role") or "leader") != "leader":
             raise HTTPException(403, "仅总领导可操作")
+
+    def require_overview_auth(request: Request,
+                              authorization: str = Header(default="")) -> None:
+        """只读总览鉴权：LEGION_OVERVIEW_PUBLIC=1 时免登录（仅建议内网部署打开，
+        公开镜像默认关闭）；否则与普通接口一样需要登录/服务令牌。"""
+        if os.environ.get("LEGION_OVERVIEW_PUBLIC", "").strip() in ("1", "true", "yes"):
+            return
+        require_auth(request, authorization)
 
     def require_agent(x_agent_token: str = Header(default="")) -> dict:
         if not x_agent_token:
@@ -2538,6 +2559,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             publish("approval.requested", pub_task(db, task))
             schedule_notify("pending_approval", task)
             return pub_task(db, task)
+        if body.ledger_only:
+            add_event(tid, "ledger_created", "台账卡：只记账不派发")
+            return pub_task(db, get_task(tid))
         return pub_task(db, dispatch(task, bg))
 
     @app.post("/api/tasks", dependencies=[Depends(require_auth)])
@@ -2783,6 +2807,37 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("UPDATE agents SET health='online', last_heartbeat=? WHERE id=?", (now_iso(), agent["id"]))
         return task
 
+    # ---------- 台账回写（聊天优先：PMO 建卡后报进度/结果） ----------
+    @app.post("/api/tasks/{tid}/progress", dependencies=[Depends(require_auth)])
+    def ledger_progress(tid: int, body: ProgressIn):
+        get_task(tid)
+        r = set_task(tid, status="running", last_heartbeat=now_iso())
+        add_event(tid, "progress", f"{body.stage} {body.log}".strip())
+        return pub_task(db, r)
+
+    @app.post("/api/tasks/{tid}/complete", dependencies=[Depends(require_auth)])
+    def ledger_complete(tid: int, body: CompleteIn):
+        get_task(tid)
+        artifacts = [{"type": "url", "url": u} for u in body.artifact_urls]
+        r = set_task(tid, status="done", result=body.result, error=None,
+                     artifacts=json.dumps(artifacts), last_heartbeat=now_iso())
+        add_event(tid, "completed", "台账回写完成")
+        return pub_task(db, r)
+
+    @app.post("/api/tasks/{tid}/fail", dependencies=[Depends(require_auth)])
+    def ledger_fail(tid: int, body: ReasonIn):
+        get_task(tid)
+        r = set_task(tid, status="failed", error=body.reason, finished_at=now_iso())
+        add_event(tid, "failed", body.reason)
+        return pub_task(db, r)
+
+    @app.post("/api/tasks/{tid}/blocked", dependencies=[Depends(require_auth)])
+    def ledger_blocked(tid: int, body: ReasonIn):
+        get_task(tid)
+        r = set_task(tid, status="blocked", error=body.reason)
+        add_event(tid, "blocked", body.reason)
+        return pub_task(db, r)
+
     # ---------- durable foundation: log-as-truth + exception inbox ----------
     @app.post("/api/durable/tasks", dependencies=[Depends(require_auth)])
     def durable_create(body: dict):
@@ -2949,6 +3004,68 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                 "agents_online": presences.count("online"),
                 "agents_network_standby": presences.count("network_standby"),
                 "tasks_running": running, "tasks_awaiting_pmo": awaiting}
+
+    # ---------- 只读总览（聊天优先：台账一页） ----------
+    @app.get("/api/overview", dependencies=[Depends(require_overview_auth)])
+    def overview():
+        """聚合四块只读数据：在办 / 等你拍板 / 已交付 / 额度。
+        无任何写操作；免登录由 LEGION_OVERVIEW_PUBLIC 控制（默认关）。"""
+        def brief(r: dict) -> dict:
+            t = pub_task(db, r)
+            return {"id": t["id"], "title": t["title"], "status": t["status"],
+                    "agent_name": t["agent_name"], "created_at": t["created_at"],
+                    "updated_at": t["updated_at"], "finished_at": t["finished_at"],
+                    "waiting_seconds": t["waiting_seconds"],
+                    "waiting_overdue": t["waiting_overdue"],
+                    "result": (t["result"] or "")[:300] or None,
+                    "error": (t["error"] or "")[:200] or None,
+                    "artifacts": t["artifacts"]}
+        in_progress = [brief(r) for r in db.q(
+            "SELECT * FROM tasks WHERE status IN"
+            " ('queued','claimed','running','awaiting_pmo') ORDER BY id DESC LIMIT 50")]
+        decisions = []
+        for r in db.q("SELECT * FROM tasks WHERE status IN"
+                      " ('pending_approval','review','blocked') ORDER BY id DESC LIMIT 50"):
+            b = brief(r)
+            b["kind"] = {"pending_approval": "redline", "review": "review",
+                         "blocked": "blocked"}[r["status"]]
+            decisions.append(b)
+        for e in durable.list_exceptions("pending"):
+            decisions.append({"id": None, "exception_id": e["id"],
+                              "title": e.get("task_title") or e.get("summary") or "例外",
+                              "status": "exception", "kind": e.get("kind") or "blocked",
+                              "agent_name": None, "created_at": None,
+                              "updated_at": None, "finished_at": None,
+                              "waiting_seconds": None, "waiting_overdue": False,
+                              "result": None,
+                              "error": (e.get("summary") or "")[:200] or None,
+                              "artifacts": []})
+        delivered = [brief(r) for r in db.q(
+            "SELECT * FROM tasks WHERE status='done'"
+            " ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC LIMIT 20")]
+        failed_recent = [brief(r) for r in db.q(
+            "SELECT * FROM tasks WHERE status IN ('failed','cancelled')"
+            " ORDER BY id DESC LIMIT 5")]
+        quota_data = None
+        qpath = pathlib.Path(data_dir) / "worker-quota.json"
+        if qpath.exists():
+            try:
+                quota_data = json.loads(qpath.read_text(encoding="utf-8"))
+            except Exception:
+                quota_data = None
+        presences = [agent_presence(r)[0]
+                     for r in db.q("SELECT * FROM agents WHERE enabled=1")]
+        return {"ok": True, "version": __version__, "generated_at": now_iso(),
+                "counts": {"in_progress": len(in_progress),
+                           "decisions": len(decisions),
+                           "delivered": len(delivered),
+                           "agents_online": presences.count("online"),
+                           "agents_network_standby": presences.count("network_standby")},
+                "in_progress": in_progress, "decisions": decisions,
+                "delivered": delivered, "failed_recent": failed_recent,
+                "quota": {"workers": quota_entries(quota_data),
+                          "updated_at": (quota_data or {}).get("updated_at")
+                          if isinstance(quota_data, dict) else None}}
 
     # ---------- 技能库 ----------
     @app.get("/api/skills", dependencies=[Depends(require_auth)])
