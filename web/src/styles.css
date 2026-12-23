@@ -168,3 +168,48 @@ h2.hot-title { color: var(--acc); }
   background: var(--acc); border: 0; border-radius: 10px; color: #1a1405;
   padding: 10px 16px; font-size: 15px; font-weight: 600; cursor: pointer;
 }
+
+/* ---- 紧凑单行列表（防瀑布） ---- */
+.col-list {
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  max-height: 312px; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: #39434f transparent;
+}
+.col-list.expanded { max-height: 520px; }
+.col-list.failed-list { max-width: 760px; }
+.row-wrap { border-bottom: 1px solid #20262f; }
+.row-wrap:last-child { border-bottom: 0; }
+.row-wrap.overdue { box-shadow: inset 3px 0 0 var(--red); }
+.row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 11px; font-size: 13.5px; line-height: 1.35; white-space: nowrap;
+}
+.row:hover { background: #1b212b; }
+.sdot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: #5b6675; }
+.sdot.dot-done { background: var(--grn); }
+.sdot.dot-running { background: var(--blu); box-shadow: 0 0 6px var(--blu); }
+.sdot.dot-wait { background: var(--acc); }
+.sdot.dot-failed { background: var(--red); }
+.row-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.row-agent {
+  color: var(--mut); font-size: 12px; max-width: 92px;
+  overflow: hidden; text-overflow: ellipsis; flex: none;
+}
+.row-time { color: var(--mut); font-size: 12px; flex: none; }
+.row-time.warn { color: var(--red); font-weight: 700; }
+.row-chev { color: var(--mut); font-size: 10px; flex: none; }
+.row-detail { padding: 2px 11px 10px 27px; white-space: normal; }
+.decide-row.compact { margin: 0 11px 9px 27px; }
+.decide-row.compact button { padding: 6px; font-size: 13px; }
+.btn-more {
+  width: 100%; margin-top: 7px; background: transparent; border: 1px dashed var(--line);
+  color: var(--mut); border-radius: 10px; padding: 7px; font-size: 13px; cursor: pointer;
+}
+.btn-more:hover { color: var(--txt); border-color: #3a4556; }
+@media (max-width: 640px) {
+  .row-agent { display: none; }
+  .col-list { max-height: 280px; }
+  .col-list.expanded { max-height: 460px; }
+  .builder { padding: 14px; }
+  .step + .step { margin-top: 14px; }
+}

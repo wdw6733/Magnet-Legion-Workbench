@@ -81,52 +81,42 @@ function fmtWait(sec: number | null): string {
   return `已等 ${(sec / 3600).toFixed(1)} 小时`;
 }
 
-function Card({ item, onDecide }: {
+const DOT_CLASS: Record<string, string> = {
+  done: "dot-done", running: "dot-running", claimed: "dot-running",
+  queued: "dot-queued", awaiting_pmo: "dot-wait", pending_approval: "dot-wait",
+  review: "dot-wait", exception: "dot-wait", blocked: "dot-wait",
+  failed: "dot-failed", cancelled: "dot-failed",
+};
+
+function Row({ item, onDecide }: {
   item: Item;
   onDecide?: (id: number, action: "approve" | "reject") => void;
 }) {
   const [open, setOpen] = useState(false);
   const when = item.finished_at || item.updated_at || item.created_at;
   const expandable = Boolean(item.body || item.result || item.error);
+  const label = item.kind ? KIND_LABEL[item.kind] || item.kind
+    : STATUS_LABEL[item.status] || item.status;
   return (
-    <div className={`card${item.waiting_overdue ? " overdue" : ""}`}>
-      <div className="card-head" onClick={() => expandable && setOpen(!open)}
-        style={{ cursor: expandable ? "pointer" : "default" }}>
-        <span className="title">
+    <div className={`row-wrap${item.waiting_overdue ? " overdue" : ""}`}>
+      <div className="row" onClick={() => expandable && setOpen(!open)}
+        style={{ cursor: expandable ? "pointer" : "default" }}
+        title={`#${item.id ?? ""} ${item.title}（${label}）`}>
+        <span className={`sdot ${DOT_CLASS[item.status] || "dot-queued"}`} />
+        <span className="row-title">
           {item.id != null ? `#${item.id} ` : ""}{item.title}
         </span>
-        <span className={`badge st-${item.status}`}>
-          {item.kind ? KIND_LABEL[item.kind] || item.kind : STATUS_LABEL[item.status] || item.status}
-        </span>
-      </div>
-      <div className="meta">
-        {item.type_name && <span className="type-tag">{item.type_name}</span>}
-        {item.agent_name && <span>{item.agent_name}</span>}
-        {when && <span>{fmtTime(when)}</span>}
+        {item.agent_name && <span className="row-agent">{item.agent_name}</span>}
         {item.waiting_seconds != null && (
-          <span className={item.waiting_overdue ? "warn" : ""}>{fmtWait(item.waiting_seconds)}</span>
+          <span className={`row-time${item.waiting_overdue ? " warn" : ""}`}>
+            {fmtWait(item.waiting_seconds)}
+          </span>
         )}
-        {expandable && <span className="expand-hint">{open ? "收起 ▲" : "展开 ▼"}</span>}
+        {when && <span className="row-time">{fmtTime(when)}</span>}
+        {expandable && <span className="row-chev">{open ? "▲" : "▼"}</span>}
       </div>
-      {open && item.body && (
-        <div className="detail"><div className="detail-label">需求</div>{item.body}</div>
-      )}
-      {open && item.error && <div className="err">{item.error}</div>}
-      {open && item.result && (
-        <div className="detail"><div className="detail-label">结果</div>{item.result}</div>
-      )}
-      {!open && item.result && <div className="result-preview">{item.result}</div>}
-      {item.artifacts?.length > 0 && (
-        <div className="meta">
-          {item.artifacts.map((a, i) =>
-            a.url ? (
-              <a key={i} href={a.url} target="_blank" rel="noreferrer">成果{i + 1}</a>
-            ) : null,
-          )}
-        </div>
-      )}
       {onDecide && item.id != null && item.status === "pending_approval" && (
-        <div className="decide-row">
+        <div className="decide-row compact">
           <button className="btn-approve" onClick={() => onDecide(item.id!, "approve")}>
             ✅ 批准执行
           </button>
@@ -135,14 +125,44 @@ function Card({ item, onDecide }: {
           </button>
         </div>
       )}
+      {open && (
+        <div className="row-detail">
+          <div className="meta">
+            <span className={`badge st-${item.status}`}>{label}</span>
+            {item.type_name && <span className="type-tag">{item.type_name}</span>}
+            {item.agent_name && <span>{item.agent_name}</span>}
+            {when && <span>{fmtTime(when)}</span>}
+          </div>
+          {item.body && (
+            <div className="detail"><div className="detail-label">需求</div>{item.body}</div>
+          )}
+          {item.error && <div className="err">{item.error}</div>}
+          {item.result && (
+            <div className="detail"><div className="detail-label">结果</div>{item.result}</div>
+          )}
+          {item.artifacts?.length > 0 && (
+            <div className="meta">
+              {item.artifacts.map((a, i) =>
+                a.url ? (
+                  <a key={i} href={a.url} target="_blank" rel="noreferrer">成果{i + 1}</a>
+                ) : null,
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
+
+const PAGE = 8;
 
 function Column({ title, items, empty, hot, onDecide }: {
   title: string; items: Item[]; empty: string; hot?: boolean;
   onDecide?: (id: number, action: "approve" | "reject") => void;
 }) {
+  const [showAll, setShowAll] = useState(false);
+  const visible = showAll ? items : items.slice(0, PAGE);
   return (
     <section className="col">
       <h2 className={hot && items.length > 0 ? "hot-title" : ""}>
@@ -151,9 +171,18 @@ function Column({ title, items, empty, hot, onDecide }: {
       {items.length === 0 ? (
         <div className="empty">{empty}</div>
       ) : (
-        items.map((it, i) => (
-          <Card key={it.id ?? `e${it.exception_id ?? i}`} item={it} onDecide={onDecide} />
-        ))
+        <>
+          <div className={`col-list${showAll ? " expanded" : ""}`}>
+            {visible.map((it, i) => (
+              <Row key={it.id ?? `e${it.exception_id ?? i}`} item={it} onDecide={onDecide} />
+            ))}
+          </div>
+          {items.length > PAGE && (
+            <button className="btn-more" onClick={() => setShowAll(!showAll)}>
+              {showAll ? "收起" : `展开全部 ${items.length} 条`}
+            </button>
+          )}
+        </>
       )}
     </section>
   );
@@ -403,7 +432,7 @@ export default function App() {
           <div className="step-title">
             <span className="step-no">3</span> 需求写清楚
           </div>
-          <textarea className="need" rows={4}
+          <textarea className="need" rows={3}
             placeholder="比如：给乡野异闻录 EP09 写一版 60 秒口播文案，3 秒钩子，落点人心…"
             value={need} onChange={(e) => setNeed(e.target.value)} />
           <button className="btn-execute" disabled={sending} onClick={() => void execute()}>
@@ -425,9 +454,11 @@ export default function App() {
       {data && data.failed_recent.length > 0 && (
         <section>
           <h2>最近失败/取消 <span className="count">{data.failed_recent.length}</span></h2>
-          {data.failed_recent.map((it, i) => (
-            <Card key={it.id ?? i} item={it} />
-          ))}
+          <div className="col-list failed-list">
+            {data.failed_recent.slice(0, PAGE).map((it, i) => (
+              <Row key={it.id ?? i} item={it} />
+            ))}
+          </div>
         </section>
       )}
 
