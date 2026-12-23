@@ -213,3 +213,17 @@ h2.hot-title { color: var(--acc); }
   .builder { padding: 14px; }
   .step + .step { margin-top: 14px; }
 }
+@media (max-width: 640px) {
+  .wrap { padding: 14px 12px 40px; }
+  h1 { font-size: 19px; }
+  .builder { margin-top: 12px; border-radius: 14px; }
+  .step-title { font-size: 14px; margin-bottom: 7px; }
+  .chips { gap: 6px; }
+  .chip { padding: 6px 10px; font-size: 13px; border-radius: 10px; }
+  .type-chip { padding: 7px 11px; font-size: 14px; }
+  .chip-sub { display: none; }
+  .chip.active .chip-sub { display: inline; }
+  .need { height: 64px; padding: 9px 11px; font-size: 14px; }
+  .btn-execute { padding: 11px; font-size: 16px; margin-top: 9px; }
+  .columns { margin-top: 16px; gap: 12px; }
+}
