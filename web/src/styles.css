@@ -222,6 +222,7 @@ h2.hot-title { color: var(--acc); }
   .chip { padding: 6px 10px; font-size: 13px; border-radius: 10px; }
   .type-chip { padding: 7px 11px; font-size: 14px; }
   .chip-sub { display: none; }
+  .chip-sub.rec { display: inline; }
   .chip.active .chip-sub { display: inline; }
   .need { height: 64px; padding: 9px 11px; font-size: 14px; }
   .btn-execute { padding: 11px; font-size: 16px; margin-top: 9px; }
@@ -349,3 +350,4 @@ h2.hot-title { color: var(--acc); }
   .review-left, .review-right { max-height: 380px; }
   .board-grid { grid-template-columns: 1fr; }
 }
+.board-pool .snap-item { width: 100%; }
