@@ -3,6 +3,13 @@
 Base: `/api`，JSON。登录后用 `Authorization: Bearer <session_token>`。
 智能体回调用 `X-Agent-Token: <token>`。实时事件 `GET /api/events`（SSE）。
 
+## Overview / 台账（聊天优先）
+- `GET /api/overview` → {counts, in_progress, decisions, delivered, failed_recent, quota}
+  只读聚合；`LEGION_OVERVIEW_PUBLIC=1` 时免登录（默认关，仅内网建议开）
+- `POST /api/tasks` 带 `ledger_only:true` 建台账卡（只记账不派发，红线仍进待审批）
+- `POST /api/tasks/{id}/progress|complete|fail|blocked` leader/服务令牌回写
+- 服务令牌：部署机 `.env` 的 `LEGION_SERVICE_TOKEN` 以 Bearer 调用（默认未设置=关闭）
+
 ## Auth
 - `POST /api/auth/setup` {password} 首次设置总领导密码（已设置则 409）
 - `POST /api/auth/login` {password} → {token}
