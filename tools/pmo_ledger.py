@@ -71,6 +71,9 @@ def main() -> int:
         p.add_argument("id", type=int)
         p.add_argument("--reason", default="")
 
+    p = sub.add_parser("cancel")
+    p.add_argument("id", type=int)
+
     p = sub.add_parser("list")
     p.add_argument("--status", default="")
 
@@ -116,6 +119,9 @@ def main() -> int:
         status, out = call(args.base, token, "POST",
                            f"/api/tasks/{args.id}/{args.cmd}",
                            {"reason": args.reason})
+    elif args.cmd == "cancel":
+        status, out = call(args.base, token, "POST",
+                           f"/api/tasks/{args.id}/cancel", {})
     elif args.cmd == "list":
         q = f"?status={args.status}" if args.status else ""
         status, out = call(args.base, token, "GET", f"/api/tasks{q}")

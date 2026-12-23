@@ -3,9 +3,15 @@
 Base: `/api`，JSON。登录后用 `Authorization: Bearer <session_token>`。
 智能体回调用 `X-Agent-Token: <token>`。实时事件 `GET /api/events`（SSE）。
 
-## Overview / 台账（聊天优先）
+## 积木派单 / Overview / 台账
+- `GET /api/task-types` → [{id,name,icon,default_agent_id,default_agent_name,channel_id,sort,enabled}]
+- `POST /api/task-types` {name,icon?,default_agent_id?,channel_id?}；`PATCH/DELETE /api/task-types/{id}`
+  （default_agent_id 传 0 清除默认执行者；种子为通用类型、默认执行者为空）
+- `POST /api/tasks` 带 `type_id` 积木派单：类型默认执行者自动带出（手工 agent_id 优先）、
+  channel_id 可省略（类型归属频道或第一个频道）、真派发；红线仍进待审批
 - `GET /api/overview` → {counts, in_progress, decisions, delivered, failed_recent, quota}
-  只读聚合；`LEGION_OVERVIEW_PUBLIC=1` 时免登录（默认关，仅内网建议开）
+- 内网免登录模式 `LEGION_OVERVIEW_PUBLIC=1`（默认关，仅内网建议开）：overview、
+  task-types、agents 列表（未带令牌时瘦身字段）、建任务、任务详情、approve/reject/cancel 免登录
 - `POST /api/tasks` 带 `ledger_only:true` 建台账卡（只记账不派发，红线仍进待审批）
 - `POST /api/tasks/{id}/progress|complete|fail|blocked` leader/服务令牌回写
 - 服务令牌：部署机 `.env` 的 `LEGION_SERVICE_TOKEN` 以 Bearer 调用（默认未设置=关闭）

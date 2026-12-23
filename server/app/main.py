@@ -204,6 +204,10 @@ CREATE TABLE IF NOT EXISTS ledger(
   kind TEXT NOT NULL, amount REAL NOT NULL, note TEXT DEFAULT '',
   entry_date TEXT NOT NULL, created_at TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS task_types(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT DEFAULT '',
+  default_agent_id INTEGER, channel_id INTEGER, sort INTEGER DEFAULT 0,
+  enabled INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS schedules(
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT DEFAULT '',
   channel_id INTEGER NOT NULL, agent_id INTEGER,
@@ -313,6 +317,24 @@ def seed(db: DB) -> None:
              " VALUES(?,?,?,?,?,?,?,?,?,?)",
              (name, adapter, role, json.dumps(tags), enabled, health, conc, weight,
               json.dumps(config), ts))
+
+
+# 积木派单任务类型种子：只放通用类型，默认执行者留空由使用者在界面配置
+SEED_TASK_TYPES = [
+    ("视频", "🎬"), ("文章文字", "✍️"), ("代码开发", "💻"),
+    ("服务器维护", "🛠️"), ("资金", "💰"), ("其他", "📦"),
+]
+
+
+def seed_task_types(db: DB) -> None:
+    """task_types 为空时写入通用类型（新库与旧库迁移都走这里）。"""
+    if db.one("SELECT id FROM task_types LIMIT 1"):
+        return
+    ts = now_iso()
+    for i, (name, icon) in enumerate(SEED_TASK_TYPES):
+        db.x("INSERT INTO task_types(name,icon,default_agent_id,channel_id,sort,enabled,"
+             "created_at,updated_at) VALUES(?,?,NULL,NULL,?,1,?,?)",
+             (name, icon, i, ts, ts))
 
 
 # ---------------------------------------------------------------- serializers
@@ -1016,11 +1038,27 @@ def sync_checklist_status(db: DB, checklist_id) -> bool:
     db.x("UPDATE checklist SET status='todo',updated_at=? WHERE id=?", (now_iso(), checklist_id))
     return True
 
+def pub_task_type(db: DB, r: dict) -> dict:
+    agent_name = None
+    if r.get("default_agent_id"):
+        a = db.one("SELECT name FROM agents WHERE id=?", (r["default_agent_id"],))
+        agent_name = a["name"] if a else None
+    return {"id": r["id"], "name": r["name"], "icon": r.get("icon") or "",
+            "default_agent_id": r.get("default_agent_id"),
+            "default_agent_name": agent_name,
+            "channel_id": r.get("channel_id"), "sort": r.get("sort") or 0,
+            "enabled": bool(r.get("enabled", 1))}
+
+
 def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     agent_name = None
     if r.get("agent_id"):
         a = db.one("SELECT name FROM agents WHERE id=?", (r["agent_id"],))
         agent_name = a["name"] if a else None
+    type_name = None
+    if r.get("type_id"):
+        trow = db.one("SELECT name FROM task_types WHERE id=?", (r["type_id"],))
+        type_name = trow["name"] if trow else None
     t = {"id": r["id"], "channel_id": r["channel_id"], "title": r["title"], "body": r["body"],
          "tags": jload(r["tags"], []), "priority": r["priority"], "assign_mode": r["assign_mode"],
          "status": r["status"], "agent_id": r["agent_id"], "agent_name": agent_name,
@@ -1029,6 +1067,7 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
          "claimed_at": r["claimed_at"], "finished_at": r["finished_at"],
          "attempts": r["attempts"], "needs_approval": bool(r["needs_approval"]),
          "checklist_id": r.get("checklist_id"),
+         "type_id": r.get("type_id"), "type_name": type_name,
          "artifacts": jload(r.get("artifacts"), []), "attachments": jload(r.get("attachments"), [])}
     if r["status"] in ("awaiting_pmo", "queued", "pending_approval", "claimed"):
         ref = r.get("updated_at") if r["status"] == "awaiting_pmo" else r.get("created_at")
@@ -1130,8 +1169,25 @@ class MessageIn(BaseModel):
     body: str = ""
     attachments: list[dict] = Field(default_factory=list)
 
+class TaskTypeIn(BaseModel):
+    name: str
+    icon: str = ""
+    default_agent_id: Optional[int] = None
+    channel_id: Optional[int] = None
+    sort: Optional[int] = None
+    enabled: bool = True
+
+class TaskTypePatch(BaseModel):
+    name: Optional[str] = None
+    icon: Optional[str] = None
+    default_agent_id: Optional[int] = None  # 0 = 清除默认执行者
+    channel_id: Optional[int] = None  # 0 = 清除归属频道
+    sort: Optional[int] = None
+    enabled: Optional[bool] = None
+
 class TaskIn(BaseModel):
-    channel_id: int
+    channel_id: Optional[int] = None  # 积木派单可不传：按类型归属频道或第一个频道
+    type_id: Optional[int] = None
     title: str
     body: str = ""
     tags: list[str] = Field(default_factory=list)
@@ -1270,12 +1326,15 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("ALTER TABLE checklist ADD COLUMN channel_id INTEGER")
     if "checklist_id" not in [r["name"] for r in db.q("PRAGMA table_info(tasks)")]:
         db.x("ALTER TABLE tasks ADD COLUMN checklist_id INTEGER")
+    if "type_id" not in [r["name"] for r in db.q("PRAGMA table_info(tasks)")]:
+        db.x("ALTER TABLE tasks ADD COLUMN type_id INTEGER")
     sess_cols = [r["name"] for r in db.q("PRAGMA table_info(sessions)")]
     if "role" not in sess_cols:
         db.x("ALTER TABLE sessions ADD COLUMN role TEXT DEFAULT 'leader'")
     if "expires_at" not in sess_cols:
         db.x("ALTER TABLE sessions ADD COLUMN expires_at TEXT")
     seed(db)
+    seed_task_types(db)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1459,8 +1518,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
 
     def require_overview_auth(request: Request,
                               authorization: str = Header(default="")) -> None:
-        """只读总览鉴权：LEGION_OVERVIEW_PUBLIC=1 时免登录（仅建议内网部署打开，
-        公开镜像默认关闭）；否则与普通接口一样需要登录/服务令牌。"""
+        """内网免登录模式鉴权：LEGION_OVERVIEW_PUBLIC=1 时免登录（仅建议内网部署
+        打开，公开镜像默认关闭），覆盖总览/类型/成员列表/积木建任务/拍板；
+        否则与普通接口一样需要登录/服务令牌。"""
         if os.environ.get("LEGION_OVERVIEW_PUBLIC", "").strip() in ("1", "true", "yes"):
             return
         require_auth(request, authorization)
@@ -2289,10 +2349,82 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         db.x("DELETE FROM channels WHERE id=?", (cid,))
         return {"ok": True}
 
+    # ---------- 任务类型（积木派单第一块） ----------
+    @app.get("/api/task-types", dependencies=[Depends(require_overview_auth)])
+    def list_task_types():
+        return [pub_task_type(db, r) for r in
+                db.q("SELECT * FROM task_types ORDER BY sort,id")]
+
+    @app.post("/api/task-types", dependencies=[Depends(require_overview_auth)])
+    def create_task_type(body: TaskTypeIn):
+        if not body.name.strip():
+            raise HTTPException(400, "类型名不能为空")
+        if body.default_agent_id and not db.one(
+                "SELECT id FROM agents WHERE id=?", (body.default_agent_id,)):
+            raise HTTPException(400, "默认执行者不存在")
+        if body.channel_id and not db.one(
+                "SELECT id FROM channels WHERE id=?", (body.channel_id,)):
+            raise HTTPException(400, "归属频道不存在")
+        sort = body.sort if body.sort is not None else (
+            db.one("SELECT COALESCE(MAX(sort),-1)+1 s FROM task_types")["s"])
+        tid = db.x("INSERT INTO task_types(name,icon,default_agent_id,channel_id,sort,"
+                   "enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                   (body.name.strip(), body.icon, body.default_agent_id or None,
+                    body.channel_id or None, sort, int(body.enabled),
+                    now_iso(), now_iso()))
+        return pub_task_type(db, db.one("SELECT * FROM task_types WHERE id=?", (tid,)))
+
+    @app.patch("/api/task-types/{tid}", dependencies=[Depends(require_overview_auth)])
+    def patch_task_type(tid: int, body: TaskTypePatch):
+        if not db.one("SELECT id FROM task_types WHERE id=?", (tid,)):
+            raise HTTPException(404, "task type not found")
+        if body.default_agent_id and not db.one(
+                "SELECT id FROM agents WHERE id=?", (body.default_agent_id,)):
+            raise HTTPException(400, "默认执行者不存在")
+        if body.channel_id and not db.one(
+                "SELECT id FROM channels WHERE id=?", (body.channel_id,)):
+            raise HTTPException(400, "归属频道不存在")
+        fields: dict[str, Any] = {}
+        if body.name is not None:
+            if not body.name.strip():
+                raise HTTPException(400, "类型名不能为空")
+            fields["name"] = body.name.strip()
+        if body.icon is not None: fields["icon"] = body.icon
+        if body.default_agent_id is not None:
+            fields["default_agent_id"] = body.default_agent_id or None
+        if body.channel_id is not None:
+            fields["channel_id"] = body.channel_id or None
+        if body.sort is not None: fields["sort"] = body.sort
+        if body.enabled is not None: fields["enabled"] = int(body.enabled)
+        if fields:
+            fields["updated_at"] = now_iso()
+            db.x(f"UPDATE task_types SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
+                 (*fields.values(), tid))
+        return pub_task_type(db, db.one("SELECT * FROM task_types WHERE id=?", (tid,)))
+
+    @app.delete("/api/task-types/{tid}", dependencies=[Depends(require_overview_auth)])
+    def delete_task_type(tid: int):
+        if not db.one("SELECT id FROM task_types WHERE id=?", (tid,)):
+            raise HTTPException(404, "task type not found")
+        db.x("UPDATE tasks SET type_id=NULL WHERE type_id=?", (tid,))
+        db.x("DELETE FROM task_types WHERE id=?", (tid,))
+        return {"ok": True}
+
     # ---------- agents ----------
-    @app.get("/api/agents", dependencies=[Depends(require_auth)])
-    def list_agents():
-        return [pub_agent(db, r) for r in db.q("SELECT * FROM agents ORDER BY id")]
+    @app.get("/api/agents", dependencies=[Depends(require_overview_auth)])
+    def list_agents(request: Request, authorization: str = Header(default="")):
+        rows = db.q("SELECT * FROM agents ORDER BY id")
+        authed = _service_token_ok(authorization) or bool(session_of(authorization))
+        if authed:
+            return [pub_agent(db, r) for r in rows]
+        # 内网免登录模式未带令牌：只给积木选人需要的瘦身字段，不回显配置
+        out = []
+        for r in rows:
+            a = pub_agent(db, r)
+            out.append({k: a[k] for k in
+                        ("id", "name", "adapter", "role", "tags", "enabled",
+                         "presence", "presence_label", "running", "awaiting")})
+        return out
 
     @app.get("/api/agents/stats", dependencies=[Depends(require_auth)])
     def agents_stats():
@@ -2501,6 +2633,28 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         return any(k.lower() in text for k in REDLINE_KEYWORDS)
 
     def create_task_internal(body: TaskIn, bg: BackgroundTasks):
+        # 积木派单：类型带默认执行者与归属频道，手工选的执行者优先
+        ttype = None
+        if body.type_id is not None:
+            ttype = db.one("SELECT * FROM task_types WHERE id=?", (body.type_id,))
+            if not ttype:
+                raise HTTPException(404, "task type not found")
+            if not body.channel_id and ttype.get("channel_id"):
+                body.channel_id = ttype["channel_id"]
+            if not body.agent_id and ttype.get("default_agent_id"):
+                agent = db.one("SELECT id FROM agents WHERE id=? AND enabled=1",
+                               (ttype["default_agent_id"],))
+                if agent:
+                    body.agent_id = agent["id"]
+                    if body.assign_mode == "auto":
+                        body.assign_mode = "mention"
+            if ttype["name"] not in body.tags:
+                body.tags = [*body.tags, ttype["name"]]
+        if not body.channel_id:
+            first = db.one("SELECT id FROM channels ORDER BY sort,id LIMIT 1")
+            if not first:
+                raise HTTPException(400, "no channel available")
+            body.channel_id = first["id"]
         if not db.one("SELECT id FROM channels WHERE id=?", (body.channel_id,)):
             raise HTTPException(404, "channel not found")
         if body.assign_mode not in ("auto", "mention", "broadcast"):
@@ -2542,10 +2696,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                          "勿重复下发；等它结束或先取消再下发。")
         approval = needs_approval_check(body)
         tid = db.x("INSERT INTO tasks(channel_id,title,body,tags,priority,assign_mode,status,agent_id,"
-                   "needs_approval,attachments,auto_accept,skill_ids,checklist_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "needs_approval,attachments,auto_accept,skill_ids,checklist_id,type_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (body.channel_id, body.title.strip(), body.body, json.dumps(body.tags), body.priority,
                     body.assign_mode, "pending_approval" if approval else "queued",
-                    body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), json.dumps(body.skill_ids), body.checklist_id, now_iso(), now_iso()))
+                    body.agent_id, int(approval), json.dumps(body.attachments), int(body.auto_accept), json.dumps(body.skill_ids), body.checklist_id, body.type_id, now_iso(), now_iso()))
         add_event(tid, "created", f"总领导下发（{body.assign_mode}）")
         if via_channel_default:
             add_event(tid, "channel_default", f"频道默认成员：{via_channel_default}")
@@ -2564,7 +2718,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             return pub_task(db, get_task(tid))
         return pub_task(db, dispatch(task, bg))
 
-    @app.post("/api/tasks", dependencies=[Depends(require_auth)])
+    @app.post("/api/tasks", dependencies=[Depends(require_overview_auth)])
     def create_task(body: TaskIn, bg: BackgroundTasks):
         return create_task_internal(body, bg)
 
@@ -2718,11 +2872,11 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         sql += " ORDER BY id DESC LIMIT 500"
         return [pub_task(db, r) for r in db.q(sql, tuple(args))]
 
-    @app.get("/api/tasks/{tid}", dependencies=[Depends(require_auth)])
+    @app.get("/api/tasks/{tid}", dependencies=[Depends(require_overview_auth)])
     def task_detail(tid: int):
         return pub_task(db, get_task(tid), detail=True)
 
-    @app.post("/api/tasks/{tid}/approve", dependencies=[Depends(require_auth)])
+    @app.post("/api/tasks/{tid}/approve", dependencies=[Depends(require_overview_auth)])
     def approve_task(tid: int, body: OpinionIn, bg: BackgroundTasks):
         task = get_task(tid)
         if task["status"] != "pending_approval":
@@ -2733,7 +2887,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         set_task(tid, status="queued")
         return pub_task(db, dispatch(get_task(tid), bg))
 
-    @app.post("/api/tasks/{tid}/reject", dependencies=[Depends(require_auth)])
+    @app.post("/api/tasks/{tid}/reject", dependencies=[Depends(require_overview_auth)])
     def reject_task(tid: int, body: OpinionIn):
         task = get_task(tid)
         if task["status"] != "pending_approval":
@@ -2753,7 +2907,7 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         set_task(tid, status="queued", result=None, error=None, finished_at=None)
         return pub_task(db, dispatch(get_task(tid), bg, force_agent_id=body.agent_id))
 
-    @app.post("/api/tasks/{tid}/cancel", dependencies=[Depends(require_auth)])
+    @app.post("/api/tasks/{tid}/cancel", dependencies=[Depends(require_overview_auth)])
     def cancel_task(tid: int):
         task = get_task(tid)
         if task["status"] in ("done", "cancelled"):
@@ -3013,7 +3167,9 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         def brief(r: dict) -> dict:
             t = pub_task(db, r)
             return {"id": t["id"], "title": t["title"], "status": t["status"],
-                    "agent_name": t["agent_name"], "created_at": t["created_at"],
+                    "agent_name": t["agent_name"], "type_name": t.get("type_name"),
+                    "body": (t["body"] or "")[:500] or None,
+                    "created_at": t["created_at"],
                     "updated_at": t["updated_at"], "finished_at": t["finished_at"],
                     "waiting_seconds": t["waiting_seconds"],
                     "waiting_overdue": t["waiting_overdue"],
