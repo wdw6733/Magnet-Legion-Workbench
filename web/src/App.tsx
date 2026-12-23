@@ -21,6 +21,12 @@ type Item = {
   body?: string | null; created_at: string | null; updated_at: string | null;
   finished_at: string | null; waiting_seconds: number | null;
   waiting_overdue: boolean; result: string | null; error: string | null;
+  has_detail?: boolean;
+  artifacts: { type?: string; url?: string }[];
+};
+
+type TaskDetail = {
+  body: string | null; result: string | null; error: string | null;
   artifacts: { type?: string; url?: string }[];
 };
 
@@ -93,13 +99,28 @@ function Row({ item, onDecide }: {
   onDecide?: (id: number, action: "approve" | "reject") => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [detailErr, setDetailErr] = useState("");
   const when = item.finished_at || item.updated_at || item.created_at;
-  const expandable = Boolean(item.body || item.result || item.error);
+  const expandable = Boolean(item.has_detail || item.body || item.result || item.error);
+  const body = detail?.body ?? item.body;
+  const result = detail?.result ?? item.result;
+  const error = detail?.error ?? item.error;
+  const artifacts = detail?.artifacts ?? item.artifacts;
+  const toggle = () => {
+    const next = !open;
+    setOpen(next);
+    if (next && item.id != null && !detail && item.has_detail) {
+      api<TaskDetail>(`/api/tasks/${item.id}`)
+        .then(setDetail)
+        .catch((e) => setDetailErr(`详情加载失败：${e instanceof Error ? e.message : String(e)}`));
+    }
+  };
   const label = item.kind ? KIND_LABEL[item.kind] || item.kind
     : STATUS_LABEL[item.status] || item.status;
   return (
     <div className={`row-wrap${item.waiting_overdue ? " overdue" : ""}`}>
-      <div className="row" onClick={() => expandable && setOpen(!open)}
+      <div className="row" onClick={() => expandable && toggle()}
         style={{ cursor: expandable ? "pointer" : "default" }}
         title={`#${item.id ?? ""} ${item.title}（${label}）`}>
         <span className={`sdot ${DOT_CLASS[item.status] || "dot-queued"}`} />
@@ -133,16 +154,20 @@ function Row({ item, onDecide }: {
             {item.agent_name && <span>{item.agent_name}</span>}
             {when && <span>{fmtTime(when)}</span>}
           </div>
-          {item.body && (
-            <div className="detail"><div className="detail-label">需求</div>{item.body}</div>
+          {detailErr && <div className="err">{detailErr}</div>}
+          {!detail && !detailErr && item.has_detail && !body && !result && !error && (
+            <div className="detail">加载详情中…</div>
           )}
-          {item.error && <div className="err">{item.error}</div>}
-          {item.result && (
-            <div className="detail"><div className="detail-label">结果</div>{item.result}</div>
+          {body && (
+            <div className="detail"><div className="detail-label">需求</div>{body}</div>
           )}
-          {item.artifacts?.length > 0 && (
+          {error && <div className="err">{error}</div>}
+          {result && (
+            <div className="detail"><div className="detail-label">结果</div>{result}</div>
+          )}
+          {artifacts?.length > 0 && (
             <div className="meta">
-              {item.artifacts.map((a, i) =>
+              {artifacts.map((a, i) =>
                 a.url ? (
                   <a key={i} href={a.url} target="_blank" rel="noreferrer">成果{i + 1}</a>
                 ) : null,
@@ -155,14 +180,16 @@ function Row({ item, onDecide }: {
   );
 }
 
-const PAGE = 8;
+const PAGE = 5;
 
 function Column({ title, items, empty, hot, onDecide }: {
   title: string; items: Item[]; empty: string; hot?: boolean;
   onDecide?: (id: number, action: "approve" | "reject") => void;
 }) {
-  const [showAll, setShowAll] = useState(false);
-  const visible = showAll ? items : items.slice(0, PAGE);
+  const [page, setPage] = useState(0);
+  const pages = Math.max(1, Math.ceil(items.length / PAGE));
+  const cur = Math.min(page, pages - 1);
+  const visible = items.slice(cur * PAGE, cur * PAGE + PAGE);
   return (
     <section className="col">
       <h2 className={hot && items.length > 0 ? "hot-title" : ""}>
@@ -172,15 +199,23 @@ function Column({ title, items, empty, hot, onDecide }: {
         <div className="empty">{empty}</div>
       ) : (
         <>
-          <div className={`col-list${showAll ? " expanded" : ""}`}>
+          <div className="col-list">
             {visible.map((it, i) => (
               <Row key={it.id ?? `e${it.exception_id ?? i}`} item={it} onDecide={onDecide} />
             ))}
           </div>
-          {items.length > PAGE && (
-            <button className="btn-more" onClick={() => setShowAll(!showAll)}>
-              {showAll ? "收起" : `展开全部 ${items.length} 条`}
-            </button>
+          {pages > 1 && (
+            <div className="pager">
+              <button className="pager-btn" disabled={cur === 0}
+                onClick={() => setPage(cur - 1)}>
+                ← 上一页
+              </button>
+              <span className="pager-info">{cur + 1} / {pages}</span>
+              <button className="pager-btn" disabled={cur >= pages - 1}
+                onClick={() => setPage(cur + 1)}>
+                下一页 →
+              </button>
+            </div>
           )}
         </>
       )}
@@ -452,14 +487,7 @@ export default function App() {
         </div>
       )}
       {data && data.failed_recent.length > 0 && (
-        <section>
-          <h2>最近失败/取消 <span className="count">{data.failed_recent.length}</span></h2>
-          <div className="col-list failed-list">
-            {data.failed_recent.slice(0, PAGE).map((it, i) => (
-              <Row key={it.id ?? i} item={it} />
-            ))}
-          </div>
-        </section>
+        <Column title="最近失败/取消" items={data.failed_recent} empty="" />
       )}
 
       <section className="config">

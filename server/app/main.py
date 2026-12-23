@@ -3165,23 +3165,25 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         """聚合四块只读数据：在办 / 等你拍板 / 已交付 / 额度。
         无任何写操作；免登录由 LEGION_OVERVIEW_PUBLIC 控制（默认关）。"""
         def brief(r: dict) -> dict:
+            # 分页摘要：只回标题/执行者/时间/状态，需求与结果展开时
+            # 再走 /api/tasks/{id} 取详情，列表再多也不撑爆响应。
             t = pub_task(db, r)
             return {"id": t["id"], "title": t["title"], "status": t["status"],
                     "agent_name": t["agent_name"], "type_name": t.get("type_name"),
-                    "body": (t["body"] or "")[:500] or None,
+                    "body": None,
                     "created_at": t["created_at"],
                     "updated_at": t["updated_at"], "finished_at": t["finished_at"],
                     "waiting_seconds": t["waiting_seconds"],
                     "waiting_overdue": t["waiting_overdue"],
-                    "result": (t["result"] or "")[:300] or None,
-                    "error": (t["error"] or "")[:200] or None,
-                    "artifacts": t["artifacts"]}
+                    "result": None, "error": None,
+                    "has_detail": bool(t["body"] or t["result"] or t["error"]),
+                    "artifacts": []}
         in_progress = [brief(r) for r in db.q(
             "SELECT * FROM tasks WHERE status IN"
-            " ('queued','claimed','running','awaiting_pmo') ORDER BY id DESC LIMIT 50")]
+            " ('queued','claimed','running','awaiting_pmo') ORDER BY id DESC LIMIT 1000")]
         decisions = []
         for r in db.q("SELECT * FROM tasks WHERE status IN"
-                      " ('pending_approval','review','blocked') ORDER BY id DESC LIMIT 50"):
+                      " ('pending_approval','review','blocked') ORDER BY id DESC LIMIT 1000"):
             b = brief(r)
             b["kind"] = {"pending_approval": "redline", "review": "review",
                          "blocked": "blocked"}[r["status"]]
@@ -3198,10 +3200,10 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
                               "artifacts": []})
         delivered = [brief(r) for r in db.q(
             "SELECT * FROM tasks WHERE status='done'"
-            " ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC LIMIT 20")]
+            " ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC LIMIT 1000")]
         failed_recent = [brief(r) for r in db.q(
             "SELECT * FROM tasks WHERE status IN ('failed','cancelled')"
-            " ORDER BY id DESC LIMIT 5")]
+            " ORDER BY id DESC LIMIT 1000")]
         quota_data = None
         qpath = pathlib.Path(data_dir) / "worker-quota.json"
         if qpath.exists():

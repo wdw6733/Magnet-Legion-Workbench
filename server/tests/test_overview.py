@@ -78,3 +78,26 @@ def test_service_token(client, auth, monkeypatch):
     assert client.get("/api/tasks", headers=hdr).status_code == 200
     bad = {"Authorization": "Bearer wrong"}
     assert client.get("/api/overview", headers=bad).status_code == 401
+
+
+def test_overview_delivered_all_summaries_for_pagination(client, auth):
+    """分页要翻到全部已交付：overview 回全部摘要（无正文），详情单独取。"""
+    cid = client.get("/api/channels", headers=auth).json()[0]["id"]
+    ids = []
+    for i in range(23):
+        r = client.post("/api/tasks", headers=auth, json={
+            "channel_id": cid, "title": f"分页测试{i}", "body": "需求正文",
+            "ledger_only": True})
+        tid = r.json()["id"]
+        client.post(f"/api/tasks/{tid}/complete", headers=auth,
+                    json={"result": f"结果{i}", "artifact_urls": []})
+        ids.append(tid)
+    ov = client.get("/api/overview", headers=auth).json()
+    assert ov["counts"]["delivered"] == 23
+    assert len(ov["delivered"]) == 23  # 不再截断到 20
+    first = ov["delivered"][0]
+    assert first["result"] is None and first["body"] is None
+    assert first["has_detail"] is True
+    detail = client.get(f"/api/tasks/{first['id']}", headers=auth).json()
+    assert detail["body"] == "需求正文"
+    assert detail["result"].startswith("结果")

@@ -172,11 +172,7 @@ h2.hot-title { color: var(--acc); }
 /* ---- 紧凑单行列表（防瀑布） ---- */
 .col-list {
   background: var(--card); border: 1px solid var(--line); border-radius: 12px;
-  max-height: 312px; overflow-y: auto; overscroll-behavior: contain;
-  scrollbar-width: thin; scrollbar-color: #39434f transparent;
 }
-.col-list.expanded { max-height: 520px; }
-.col-list.failed-list { max-width: 760px; }
 .row-wrap { border-bottom: 1px solid #20262f; }
 .row-wrap:last-child { border-bottom: 0; }
 .row-wrap.overdue { box-shadow: inset 3px 0 0 var(--red); }
@@ -201,15 +197,19 @@ h2.hot-title { color: var(--acc); }
 .row-detail { padding: 2px 11px 10px 27px; white-space: normal; }
 .decide-row.compact { margin: 0 11px 9px 27px; }
 .decide-row.compact button { padding: 6px; font-size: 13px; }
-.btn-more {
-  width: 100%; margin-top: 7px; background: transparent; border: 1px dashed var(--line);
-  color: var(--mut); border-radius: 10px; padding: 7px; font-size: 13px; cursor: pointer;
+.pager {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-top: 8px; gap: 8px;
 }
-.btn-more:hover { color: var(--txt); border-color: #3a4556; }
+.pager-btn {
+  background: transparent; border: 1px solid var(--line); color: var(--txt);
+  border-radius: 10px; padding: 7px 14px; font-size: 13px; cursor: pointer;
+}
+.pager-btn:hover:not(:disabled) { border-color: #3a4556; }
+.pager-btn:disabled { color: var(--mut); opacity: .45; cursor: default; }
+.pager-info { color: var(--mut); font-size: 13px; }
 @media (max-width: 640px) {
   .row-agent { display: none; }
-  .col-list { max-height: 280px; }
-  .col-list.expanded { max-height: 460px; }
   .builder { padding: 14px; }
   .step + .step { margin-top: 14px; }
 }
