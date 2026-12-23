@@ -22,7 +22,7 @@ def auth(client):
 def test_seed_types_generic_no_default_agent(client, auth):
     types = client.get("/api/task-types", headers=auth).json()
     names = [t["name"] for t in types]
-    assert names == ["视频", "文章文字", "代码开发", "服务器维护", "资金", "其他"]
+    assert names == ["视频", "文章文字", "自媒体文章", "代码开发", "服务器维护", "资金", "其他"]
     assert all(t["default_agent_id"] is None for t in types)
     assert all(t["icon"] for t in types)
 
@@ -37,7 +37,7 @@ def test_type_crud_and_default_agent(client, auth):
     agents = client.get("/api/agents", headers=auth).json()
     mock = next(a for a in agents if a["adapter"] == "mock")
     r = client.post("/api/task-types", headers=auth, json={
-        "name": "自媒体文章", "icon": "📰", "default_agent_id": mock["id"]})
+        "name": "短视频脚本", "icon": "🎞️", "default_agent_id": mock["id"]})
     assert r.status_code == 200, r.text
     t = r.json()
     assert t["default_agent_id"] == mock["id"]
@@ -97,7 +97,7 @@ def test_public_lan_mode_brick_flow(client, auth, monkeypatch):
     monkeypatch.setenv("LEGION_OVERVIEW_PUBLIC", "1")
     # 免登录读类型/成员（成员瘦身，无配置回显）
     types = client.get("/api/task-types").json()
-    assert len(types) == 6
+    assert len(types) == 7
     agents = client.get("/api/agents").json()
     assert agents and all("config_public" not in a for a in agents)
     mock = next(a for a in agents if a["adapter"] == "mock")

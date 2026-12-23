@@ -11,7 +11,10 @@ type TaskType = {
 
 type Agent = {
   id: number; name: string; adapter: string; role: string; tags: string[];
-  enabled: boolean; presence: string; presence_label: string;
+  enabled: boolean; tier?: string; presence: string; presence_label: string;
+  heartbeat_age_seconds?: number | null;
+  quota?: Record<string, unknown> | number | string | null;
+  last_failure?: { task_id: number; error: string | null; at: string | null } | null;
   running: number; awaiting: number;
 };
 
@@ -21,12 +24,17 @@ type Item = {
   body?: string | null; created_at: string | null; updated_at: string | null;
   finished_at: string | null; waiting_seconds: number | null;
   waiting_overdue: boolean; result: string | null; error: string | null;
+  duration_seconds?: number | null; duration_basis?: string | null;
+  duration_final?: boolean; usage?: Record<string, number> | null;
   has_detail?: boolean;
   artifacts: { type?: string; url?: string }[];
 };
 
 type TaskDetail = {
   body: string | null; result: string | null; error: string | null;
+  agent_name?: string | null;
+  duration_seconds?: number | null; duration_basis?: string | null;
+  duration_final?: boolean; usage?: Record<string, number> | null;
   artifacts: { type?: string; url?: string }[];
 };
 
@@ -85,6 +93,31 @@ function fmtWait(sec: number | null): string {
   if (sec == null) return "";
   if (sec < 3600) return `已等 ${Math.max(1, Math.round(sec / 60))} 分钟`;
   return `已等 ${(sec / 3600).toFixed(1)} 小时`;
+}
+
+function fmtDuration(sec: number | null | undefined): string {
+  if (sec == null) return "";
+  if (sec < 60) return `${sec} 秒`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`;
+  return `${(sec / 3600).toFixed(1)} 小时`;
+}
+
+const QUOTA_LABEL: Record<string, string> = {
+  quota_weekly: "周额度", quota_extra: "额外额度", weekly: "周额度",
+  extra: "额外", balance: "余额", remaining: "剩余", quota: "额度",
+};
+
+// 额度只显示数据源里真实有的数值字段，没有就不显示（不编造）
+function fmtQuota(q: Agent["quota"]): string {
+  if (q == null) return "";
+  if (typeof q === "number" || typeof q === "string") return `额度 ${q}`;
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(q)) {
+    if (typeof v !== "number") continue;
+    parts.push(`${QUOTA_LABEL[k] || k} ${v}`);
+    if (parts.length >= 2) break;
+  }
+  return parts.join(" · ");
 }
 
 const DOT_CLASS: Record<string, string> = {
@@ -154,6 +187,19 @@ function Row({ item, onDecide }: {
             {item.agent_name && <span>{item.agent_name}</span>}
             {when && <span>{fmtTime(when)}</span>}
           </div>
+          {(detail?.duration_seconds ?? item.duration_seconds) != null && (
+            <div className="cost-line">
+              🧾 成本账：执行者 {detail?.agent_name ?? item.agent_name ?? "未指派"}
+              {" · "}{(detail?.duration_final ?? item.duration_final) ? "耗时" : "已耗时"}{" "}
+              {fmtDuration(detail?.duration_seconds ?? item.duration_seconds)}
+              （{(detail?.duration_basis ?? item.duration_basis) === "claimed_to_finished"
+                ? "认领→完成" : "创建→完成"}）
+              {(detail?.usage ?? item.usage) && (
+                <> · 用量 {Object.entries(detail?.usage ?? item.usage ?? {})
+                  .map(([k, v]) => `${k} ${v}`).join(" · ")}</>
+              )}
+            </div>
+          )}
           {detailErr && <div className="err">{detailErr}</div>}
           {!detail && !detailErr && item.has_detail && !body && !result && !error && (
             <div className="detail">加载详情中…</div>
@@ -223,6 +269,28 @@ function Column({ title, items, empty, hot, onDecide }: {
   );
 }
 
+function AgentChip({ a, active, isDefault, onPick }: {
+  a: Agent; active: boolean; isDefault: boolean; onPick: () => void;
+}) {
+  const quota = fmtQuota(a.quota);
+  const fail = a.last_failure?.error || "";
+  const health = [a.presence_label, quota,
+    a.running > 0 ? `在办 ${a.running}` : ""].filter(Boolean).join(" · ");
+  return (
+    <button className={`chip agent-chip${active ? " active" : ""}`} onClick={onPick}
+      title={[a.role || a.adapter, fail ? `最近失败 #${a.last_failure?.task_id}：${fail}` : ""]
+        .filter(Boolean).join("\n")}>
+      <span className="agent-chip-top">
+        <span className={`dot pres-${a.presence}`} />
+        {a.name}
+        {isDefault && <span className="chip-sub">默认</span>}
+      </span>
+      <span className="chip-health">{health}</span>
+      {fail && <span className="chip-fail">⚠ {fail.length > 22 ? `${fail.slice(0, 22)}…` : fail}</span>}
+    </button>
+  );
+}
+
 export default function App() {
   const [data, setData] = useState<Overview | null>(null);
   const [types, setTypes] = useState<TaskType[]>([]);
@@ -237,6 +305,7 @@ export default function App() {
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState("");
   const [showConfig, setShowConfig] = useState(false);
+  const [showBackup, setShowBackup] = useState(false);
   const [newTypeName, setNewTypeName] = useState("");
   const [newTypeIcon, setNewTypeIcon] = useState("🧩");
   const noticeTimer = useRef<number | undefined>(undefined);
@@ -278,6 +347,16 @@ export default function App() {
 
   const curType = useMemo(() => types.find((t) => t.id === typeId) || null, [types, typeId]);
   const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
+  const mainAgents = useMemo(
+    () => enabledAgents.filter((a) => a.tier !== "backup"), [enabledAgents]);
+  const backupAgents = useMemo(
+    () => enabledAgents.filter((a) => a.tier === "backup"), [enabledAgents]);
+
+  useEffect(() => {
+    if (agentId != null && backupAgents.some((a) => a.id === agentId)) {
+      setShowBackup(true);
+    }
+  }, [agentId, backupAgents]);
 
   useEffect(() => {
     if (!agentTouched) setAgentId(curType?.default_agent_id ?? null);
@@ -340,6 +419,18 @@ export default function App() {
         body: JSON.stringify({ default_agent_id: aid }),
       });
       flash("默认分工已保存");
+      void load();
+    } catch (e) {
+      flash(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const setTier = async (aid: number, tier: string) => {
+    try {
+      await api(`/api/agents/${aid}/tier`, {
+        method: "PATCH", body: JSON.stringify({ tier }),
+      });
+      flash(tier === "backup" ? "已移到备用组" : "已移到主力组");
       void load();
     } catch (e) {
       flash(`保存失败：${e instanceof Error ? e.message : String(e)}`);
@@ -443,24 +534,35 @@ export default function App() {
             )}
             {agentTouched && <span className="step-hint">已手工改选</span>}
           </div>
+          <div className="group-label">主力</div>
           <div className="chips">
             <button className={`chip${agentId === null ? " active" : ""}`}
               onClick={() => { setAgentId(null); setAgentTouched(true); }}>
               🤖 自动认领
             </button>
-            {enabledAgents.map((a) => (
-              <button key={a.id}
-                className={`chip${a.id === agentId ? " active" : ""}`}
-                onClick={() => { setAgentId(a.id); setAgentTouched(true); }}
-                title={a.role || a.adapter}>
-                <span className={`dot pres-${a.presence}`} />
-                {a.name}
-                {curType?.default_agent_id === a.id && <span className="chip-sub">默认</span>}
-                {a.running > 0 && <span className="chip-sub">在办 {a.running}</span>}
-              </button>
+            {mainAgents.map((a) => (
+              <AgentChip key={a.id} a={a} active={a.id === agentId}
+                isDefault={curType?.default_agent_id === a.id}
+                onPick={() => { setAgentId(a.id); setAgentTouched(true); }} />
             ))}
             {enabledAgents.length === 0 && <div className="empty">暂无启用成员</div>}
           </div>
+          {backupAgents.length > 0 && (
+            <>
+              <button className="backup-toggle" onClick={() => setShowBackup(!showBackup)}>
+                备用执行者（{backupAgents.length}）{showBackup ? "▲ 收起" : "▼ 展开"}
+              </button>
+              {showBackup && (
+                <div className="chips backup-chips">
+                  {backupAgents.map((a) => (
+                    <AgentChip key={a.id} a={a} active={a.id === agentId}
+                      isDefault={curType?.default_agent_id === a.id}
+                      onPick={() => { setAgentId(a.id); setAgentTouched(true); }} />
+                  ))}
+                </div>
+              )}
+            </>
+          )}
         </div>
 
         <div className="step">
@@ -510,6 +612,17 @@ export default function App() {
                   onClick={() => void removeType(t.id, t.name)}>
                   删除
                 </button>
+              </div>
+            ))}
+            <div className="config-sub">执行者分组（备用默认折叠）</div>
+            {enabledAgents.map((a) => (
+              <div className="config-row" key={`tier-${a.id}`}>
+                <span className="config-name">{a.name}</span>
+                <select value={a.tier === "backup" ? "backup" : "main"}
+                  onChange={(e) => void setTier(a.id, e.target.value)}>
+                  <option value="main">主力</option>
+                  <option value="backup">备用</option>
+                </select>
               </div>
             ))}
             <div className="config-row add-row">

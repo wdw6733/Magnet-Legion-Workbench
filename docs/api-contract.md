@@ -9,7 +9,13 @@ Base: `/api`，JSON。登录后用 `Authorization: Bearer <session_token>`。
   （default_agent_id 传 0 清除默认执行者；种子为通用类型、默认执行者为空）
 - `POST /api/tasks` 带 `type_id` 积木派单：类型默认执行者自动带出（手工 agent_id 优先）、
   channel_id 可省略（类型归属频道或第一个频道）、真派发；红线仍进待审批
-- `GET /api/overview` → {counts, in_progress, decisions, delivered, failed_recent, quota}
+- `GET /api/overview` → {counts, agents（健康诊断瘦身版）, in_progress, decisions,
+  delivered, failed_recent, quota}；任务摘要含成本账字段 duration_seconds /
+  duration_basis（claimed_to_finished|created_to_finished）/ duration_final / usage
+  （用量无记录为 null，不编造）
+- `GET /api/agents` 每成员含 tier（main|backup，config.tier=backup 才备用，其余主力）、
+  presence/presence_label、quota（worker-quota.json 匹配，无数据源为 null）、
+  last_failure（最近 failed 任务摘要或 null）；`PATCH /api/agents/{id}/tier` {tier} 改分组
 - 内网免登录模式 `LEGION_OVERVIEW_PUBLIC=1`（默认关，仅内网建议开）：overview、
   task-types、agents 列表（未带令牌时瘦身字段）、建任务、任务详情、approve/reject/cancel 免登录
 - `POST /api/tasks` 带 `ledger_only:true` 建台账卡（只记账不派发，红线仍进待审批）

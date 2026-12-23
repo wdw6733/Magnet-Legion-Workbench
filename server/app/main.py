@@ -321,7 +321,7 @@ def seed(db: DB) -> None:
 
 # 积木派单任务类型种子：只放通用类型，默认执行者留空由使用者在界面配置
 SEED_TASK_TYPES = [
-    ("视频", "🎬"), ("文章文字", "✍️"), ("代码开发", "💻"),
+    ("视频", "🎬"), ("文章文字", "✍️"), ("自媒体文章", "📰"), ("代码开发", "💻"),
     ("服务器维护", "🛠️"), ("资金", "💰"), ("其他", "📦"),
 ]
 
@@ -329,12 +329,37 @@ SEED_TASK_TYPES = [
 def seed_task_types(db: DB) -> None:
     """task_types 为空时写入通用类型（新库与旧库迁移都走这里）。"""
     if db.one("SELECT id FROM task_types LIMIT 1"):
+        ensure_self_media_type(db)
         return
     ts = now_iso()
     for i, (name, icon) in enumerate(SEED_TASK_TYPES):
         db.x("INSERT INTO task_types(name,icon,default_agent_id,channel_id,sort,enabled,"
              "created_at,updated_at) VALUES(?,?,NULL,NULL,?,1,?,?)",
              (name, icon, i, ts, ts))
+    db.x("INSERT OR IGNORE INTO meta(key,value) VALUES('seeded_type_self_media_v1',?)",
+         (ts,))
+
+
+def ensure_self_media_type(db: DB) -> None:
+    """旧库一次性补「自媒体文章」独立类（meta 标记防复活：用户删掉后不再补）。
+    默认执行者参照「文章文字」类的现配置预配，没有则留空自动认领。"""
+    if db.one("SELECT value FROM meta WHERE key='seeded_type_self_media_v1'"):
+        return
+    ts = now_iso()
+    if not db.one("SELECT id FROM task_types WHERE name='自媒体文章'"):
+        ref = db.one("SELECT default_agent_id,sort FROM task_types"
+                     " WHERE name='文章文字' ORDER BY sort,id LIMIT 1")
+        if ref:
+            sort, default_agent = ref["sort"], ref["default_agent_id"]
+        else:
+            sort = db.one("SELECT COALESCE(MAX(sort),-1)+1 s FROM task_types")["s"]
+            default_agent = None
+        # sort 与「文章文字」相同、id 更大 → 排序紧随其后，不动其它类型顺序
+        db.x("INSERT INTO task_types(name,icon,default_agent_id,channel_id,sort,enabled,"
+             "created_at,updated_at) VALUES('自媒体文章','📰',?,NULL,?,1,?,?)",
+             (default_agent, sort, ts, ts))
+    db.x("INSERT OR IGNORE INTO meta(key,value) VALUES('seeded_type_self_media_v1',?)",
+         (ts,))
 
 
 # ---------------------------------------------------------------- serializers
@@ -392,7 +417,39 @@ def agent_presence(r: dict) -> tuple[str, str, Optional[int]]:
     return "stale", "心跳过期", age
 
 
-def pub_agent(db: DB, r: dict) -> dict:
+def agent_tier(r: dict) -> str:
+    """执行者分组：config.tier=backup 才进备用折叠区，其余一律主力。
+    保守推断——不按 adapter 猜（同为 openai_compatible 既有主力也有公益站备用）。"""
+    cfg = jload(r.get("config"), {})
+    return "backup" if str(cfg.get("tier") or "").lower() == "backup" else "main"
+
+
+def match_agent_quota(r: dict, quota_data: Any) -> Optional[Any]:
+    """额度匹配：成员名 / config.worker 与 worker-quota.json 键相等或互相包含。
+    无数据源或没匹配上返回 None，前端不显示、不编造。"""
+    if not quota_data:
+        return None
+    cfg = jload(r.get("config"), {})
+    cands = [str(r.get("name") or ""), str(cfg.get("worker") or "")]
+    for key, val in quota_entries(quota_data).items():
+        if any(c and (c == key or key in c or c in key) for c in cands):
+            return val
+    return None
+
+
+def last_failure_of(db: DB, agent_id: int) -> Optional[dict]:
+    """该成员最近一条 failed 任务的错误摘要（健康诊断用）。"""
+    row = db.one("SELECT id,error,finished_at,updated_at FROM tasks"
+                 " WHERE agent_id=? AND status='failed' ORDER BY id DESC LIMIT 1",
+                 (agent_id,))
+    if not row:
+        return None
+    return {"task_id": row["id"],
+            "error": (row.get("error") or "")[:160] or None,
+            "at": row.get("finished_at") or row.get("updated_at")}
+
+
+def pub_agent(db: DB, r: dict, quota_data: Any = None) -> dict:
     running = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status IN ('claimed','running')",
                      (r["id"],))["c"]
     awaiting = db.one("SELECT COUNT(*) c FROM tasks WHERE agent_id=? AND status='awaiting_pmo'",
@@ -400,8 +457,11 @@ def pub_agent(db: DB, r: dict) -> dict:
     presence, presence_label, hb_age = agent_presence(r)
     return {"id": r["id"], "name": r["name"], "adapter": r["adapter"], "role": r["role"],
             "tags": jload(r["tags"], []), "enabled": bool(r["enabled"]), "health": r["health"],
+            "tier": agent_tier(r),
             "presence": presence, "presence_label": presence_label,
             "heartbeat_age_seconds": hb_age,
+            "quota": match_agent_quota(r, quota_data),
+            "last_failure": last_failure_of(db, r["id"]),
             "concurrency": r["concurrency"], "running": running, "awaiting": awaiting,
             "weight": r["weight"],
             "last_heartbeat": r["last_heartbeat"],
@@ -1077,6 +1137,29 @@ def pub_task(db: DB, r: dict, detail: bool = False) -> dict:
     else:
         t["waiting_seconds"] = None
         t["waiting_overdue"] = False
+    # 每任务成本账：耗时口径——有认领时间按「认领→完成」，否则「创建→完成」；
+    # 未完成按到当前时刻（duration_final=False）。token/额度用量只透传产物里
+    # 已记录的 usage，没有就不给（None），不编造。
+    start_raw, basis = (r.get("claimed_at"), "claimed_to_finished") \
+        if r.get("claimed_at") else (r.get("created_at"), "created_to_finished")
+    start_dt = parse_iso(start_raw)
+    end_dt = parse_iso(r.get("finished_at"))
+    if start_dt is not None:
+        end_ref = end_dt or datetime.now(timezone.utc)
+        t["duration_seconds"] = max(0, int((end_ref - start_dt).total_seconds()))
+        t["duration_basis"] = basis
+        t["duration_final"] = end_dt is not None
+    else:
+        t["duration_seconds"] = None
+        t["duration_basis"] = None
+        t["duration_final"] = False
+    usage = None
+    for a in t["artifacts"]:
+        if isinstance(a, dict) and isinstance(a.get("usage"), dict) and a["usage"]:
+            usage = {k: v for k, v in a["usage"].items()
+                     if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            break
+    t["usage"] = usage or None
     if detail:
         t["events"] = db.q("SELECT id,kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id",
                            (r["id"],))
@@ -1123,6 +1206,9 @@ class AgentIn(BaseModel):
     weight: float = 1.0
     enabled: bool = False
     config: dict = Field(default_factory=dict)
+
+class TierIn(BaseModel):
+    tier: str
 
 class AgentPatch(BaseModel):
     name: Optional[str] = None
@@ -2411,20 +2497,43 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         return {"ok": True}
 
     # ---------- agents ----------
+    def load_worker_quota() -> Any:
+        qpath = pathlib.Path(data_dir) / "worker-quota.json"
+        if qpath.exists():
+            try:
+                return json.loads(qpath.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        return None
+
     @app.get("/api/agents", dependencies=[Depends(require_overview_auth)])
     def list_agents(request: Request, authorization: str = Header(default="")):
         rows = db.q("SELECT * FROM agents ORDER BY id")
+        quota_data = load_worker_quota()
         authed = _service_token_ok(authorization) or bool(session_of(authorization))
         if authed:
-            return [pub_agent(db, r) for r in rows]
-        # 内网免登录模式未带令牌：只给积木选人需要的瘦身字段，不回显配置
+            return [pub_agent(db, r, quota_data) for r in rows]
+        # 内网免登录模式未带令牌：只给积木选人+健康诊断需要的瘦身字段，不回显配置
         out = []
         for r in rows:
-            a = pub_agent(db, r)
+            a = pub_agent(db, r, quota_data)
             out.append({k: a[k] for k in
-                        ("id", "name", "adapter", "role", "tags", "enabled",
-                         "presence", "presence_label", "running", "awaiting")})
+                        ("id", "name", "adapter", "role", "tags", "enabled", "tier",
+                         "presence", "presence_label", "heartbeat_age_seconds",
+                         "quota", "last_failure", "running", "awaiting")})
         return out
+
+    @app.patch("/api/agents/{aid}/tier", dependencies=[Depends(require_overview_auth)])
+    def patch_agent_tier(aid: int, body: TierIn):
+        """只改分组（主力/备用），写 config.tier，不碰其它配置。"""
+        if body.tier not in ("main", "backup"):
+            raise HTTPException(400, "tier 只能是 main 或 backup")
+        r = db.one("SELECT * FROM agents WHERE id=?", (aid,))
+        if not r:
+            raise HTTPException(404, "agent not found")
+        cfg = {**jload(r["config"], {}), "tier": body.tier}
+        db.x("UPDATE agents SET config=? WHERE id=?", (json.dumps(cfg), aid))
+        return {"id": aid, "tier": body.tier}
 
     @app.get("/api/agents/stats", dependencies=[Depends(require_auth)])
     def agents_stats():
@@ -3171,10 +3280,14 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
             return {"id": t["id"], "title": t["title"], "status": t["status"],
                     "agent_name": t["agent_name"], "type_name": t.get("type_name"),
                     "body": None,
-                    "created_at": t["created_at"],
+                    "created_at": t["created_at"], "claimed_at": t["claimed_at"],
                     "updated_at": t["updated_at"], "finished_at": t["finished_at"],
                     "waiting_seconds": t["waiting_seconds"],
                     "waiting_overdue": t["waiting_overdue"],
+                    "duration_seconds": t["duration_seconds"],
+                    "duration_basis": t["duration_basis"],
+                    "duration_final": t["duration_final"],
+                    "usage": t["usage"],
                     "result": None, "error": None,
                     "has_detail": bool(t["body"] or t["result"] or t["error"]),
                     "artifacts": []}
@@ -3204,21 +3317,25 @@ def create_app(data_dir: Optional[str] = None) -> FastAPI:
         failed_recent = [brief(r) for r in db.q(
             "SELECT * FROM tasks WHERE status IN ('failed','cancelled')"
             " ORDER BY id DESC LIMIT 1000")]
-        quota_data = None
-        qpath = pathlib.Path(data_dir) / "worker-quota.json"
-        if qpath.exists():
-            try:
-                quota_data = json.loads(qpath.read_text(encoding="utf-8"))
-            except Exception:
-                quota_data = None
-        presences = [agent_presence(r)[0]
-                     for r in db.q("SELECT * FROM agents WHERE enabled=1")]
+        quota_data = load_worker_quota()
+        agent_rows = db.q("SELECT * FROM agents ORDER BY id")
+        presences = [agent_presence(r)[0] for r in agent_rows if r["enabled"]]
+        # 执行者健康诊断（瘦身版，与 /api/agents 同口径）：分组/在线/额度/最近失败
+        agents_health = []
+        for r in agent_rows:
+            a = pub_agent(db, r, quota_data)
+            agents_health.append({k: a[k] for k in
+                                  ("id", "name", "adapter", "enabled", "tier",
+                                   "presence", "presence_label",
+                                   "heartbeat_age_seconds", "quota",
+                                   "last_failure", "running", "awaiting")})
         return {"ok": True, "version": __version__, "generated_at": now_iso(),
                 "counts": {"in_progress": len(in_progress),
                            "decisions": len(decisions),
                            "delivered": len(delivered),
                            "agents_online": presences.count("online"),
                            "agents_network_standby": presences.count("network_standby")},
+                "agents": agents_health,
                 "in_progress": in_progress, "decisions": decisions,
                 "delivered": delivered, "failed_recent": failed_recent,
                 "quota": {"workers": quota_entries(quota_data),

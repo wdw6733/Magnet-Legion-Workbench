@@ -227,3 +227,18 @@ h2.hot-title { color: var(--acc); }
   .btn-execute { padding: 11px; font-size: 16px; margin-top: 9px; }
   .columns { margin-top: 16px; gap: 12px; }
 }
+
+/* ---- 执行者分组 + 健康诊断小字 ---- */
+.group-label { color: var(--mut); font-size: 12px; margin: 2px 0 6px; letter-spacing: 1px; }
+.agent-chip { flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 12px; }
+.agent-chip-top { display: inline-flex; align-items: center; gap: 7px; }
+.chip-health { font-size: 11px; color: var(--mut); font-weight: 400; }
+.chip-fail { font-size: 11px; color: #ff9d97; font-weight: 400; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.backup-toggle {
+  margin-top: 10px; background: transparent; border: 1px dashed var(--line);
+  color: var(--mut); border-radius: 10px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+}
+.backup-toggle:hover { color: var(--txt); border-color: #3a4556; }
+.backup-chips { margin-top: 8px; opacity: .92; }
+.cost-line { color: var(--mut); font-size: 12.5px; margin-top: 6px; }
+.config-sub { color: var(--mut); font-size: 12.5px; margin: 12px 0 2px; letter-spacing: 1px; }
